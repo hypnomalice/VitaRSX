@@ -523,42 +523,16 @@ int main(void) {
         fclose(init_log);
     }
 
-    /* 7. Record static orbital backdrop ring ONCE into a hardware VrsxCmdList */
-    VrsxCmdList *static_ring_cl = vrsx_cmdlist_create(NULL);
-    if (static_ring_cl && vrsx_cmdlist_begin_record(static_ring_cl) == VRSX_OK) {
-        const float aspect = 544.0f / 960.0f;
-        const float ring_mvp[16] = {
-            0.70f * aspect, 0.0f,  0.0f, 0.0f,
-            0.0f,           0.70f, 0.0f, 0.0f,
-            0.0f,           0.0f,  0.1f, 0.85f,
-            0.0f,           0.0f,  0.0f, 1.0f
-        };
-        vrsx_ps3_fifo_push_vp_const(&bridge, 0u, ring_mvp, 4u);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_DEPTH_TEST_ENABLE, 1u);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_DEPTH_MASK, 1u);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_DEPTH_FUNC, VRSX_CMP_LEQUAL);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_CULL_FACE_ENABLE, 0u);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0u * 4u, (1u << 31) | OFF_RING_POS_BE);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0u * 4u, (16u << 8) | (4u << 4) | VRSX_VTX_F32);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3u * 4u, (1u << 31) | OFF_RING_COL);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3u * 4u, (4u << 8) | (4u << 4) | VRSX_VTX_U8N);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8u * 4u, (1u << 31) | OFF_RING_UV_BE);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8u * 4u, (8u << 8) | (2u << 4) | VRSX_VTX_F32);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_INDEX_ARRAY_ADDRESS, OFF_RING_IDX_BE);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_INDEX_ARRAY_DMA, (VRSX_INDEX_U16 << 4) | VRSX_LOC_MAIN);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_BEGIN_END, VRSX_PRIM_TRIANGLES);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_DRAW_INDEX_ARRAY, ((RING_INDICES - 1u) << 24) | 0u);
-        vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_BEGIN_END, VRSX_PRIM_NONE);
-        vrsx_ps3_rsx_flush_and_reset(&bridge);
-        vrsx_cmdlist_end_record(static_ring_cl);
-    }
+    /* 7. Create triple-buffered hardware VrsxCmdList for per-frame deferred backdrop recording.
+     * On SGX543 hardware, sceGxmExecuteCommandList() patches the VDM return-link in place,
+     * so each frame records into the next triple-buffered VgxmDeferredCtx slot before executing. */
+    VrsxCmdList *ring_cl = vrsx_cmdlist_create(NULL);
 
     init_log = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
     if (init_log) {
-        fprintf(init_log, "runtime_cg=%d static_cmdlist_valid=%d static_cmdlist_draws=%u\n",
+        fprintf(init_log, "runtime_cg=%d ring_cmdlist_created=%d\n",
                 vgxm_runtime_cg_available() ? 1 : 0,
-                vrsx_cmdlist_is_valid(static_ring_cl) ? 1 : 0,
-                vrsx_cmdlist_draw_count(static_ring_cl));
+                ring_cl ? 1 : 0);
         fclose(init_log);
     }
 
@@ -600,7 +574,37 @@ int main(void) {
             vrsx_ps3_spu_submit(&bridge, &job);
         }
 
-        /* Stage B: Execute PPU guest function via VppcDispatchTable in parallel with SPU */
+        /* Stage B0: Record orbital backdrop ring into next triple-buffered VrsxCmdList slot
+         * in parallel with the SPU job running on Core 1/2 */
+        if (ring_cl && vrsx_cmdlist_begin_record(ring_cl) == VRSX_OK) {
+            const float aspect = 544.0f / 960.0f;
+            const float ring_mvp[16] = {
+                0.70f * aspect, 0.0f,  0.0f, 0.0f,
+                0.0f,           0.70f, 0.0f, 0.0f,
+                0.0f,           0.0f,  0.1f, 0.85f,
+                0.0f,           0.0f,  0.0f, 1.0f
+            };
+            vrsx_ps3_fifo_push_vp_const(&bridge, 0u, ring_mvp, 4u);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_DEPTH_TEST_ENABLE, 1u);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_DEPTH_MASK, 1u);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_DEPTH_FUNC, VRSX_CMP_LEQUAL);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_CULL_FACE_ENABLE, 0u);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 0u * 4u, (1u << 31) | OFF_RING_POS_BE);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 0u * 4u, (16u << 8) | (4u << 4) | VRSX_VTX_F32);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 3u * 4u, (1u << 31) | OFF_RING_COL);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 3u * 4u, (4u << 8) | (4u << 4) | VRSX_VTX_U8N);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8u * 4u, (1u << 31) | OFF_RING_UV_BE);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8u * 4u, (8u << 8) | (2u << 4) | VRSX_VTX_F32);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_INDEX_ARRAY_ADDRESS, OFF_RING_IDX_BE);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_INDEX_ARRAY_DMA, (VRSX_INDEX_U16 << 4) | VRSX_LOC_MAIN);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_BEGIN_END, VRSX_PRIM_TRIANGLES);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_DRAW_INDEX_ARRAY, ((RING_INDICES - 1u) << 24) | 0u);
+            vrsx_ps3_fifo_push_1(&bridge, VRSX_NV4097_SET_BEGIN_END, VRSX_PRIM_NONE);
+            vrsx_ps3_rsx_flush_and_reset(&bridge);
+            vrsx_cmdlist_end_record(ring_cl);
+        }
+
+        /* Stage B1: Execute PPU guest function via VppcDispatchTable in parallel with SPU */
         uint64_t t_ppu0 = vppc_time_us();
         PpuVerticalSliceCtx pctx = { &bridge, &vppc_mem, angle };
         vrsx_ps3_ppu_call(&bridge, PPU_PC_FRAME_BUILD, &pctx);
@@ -630,33 +634,17 @@ int main(void) {
         };
         vrsx_submit_fifo_words(clear_words, 6u);
 
-        /* Replay static backdrop ring in 1 hardware sceGxmExecuteCommandList call */
-        if (frame == 0u) {
-            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
-            if (lf) { fprintf(lf, "[f0] before_cmdlist_execute\n"); fclose(lf); }
-        }
-        if (vrsx_cmdlist_is_valid(static_ring_cl)) {
-            vrsx_cmdlist_execute(static_ring_cl);
-        }
-        if (frame == 0u) {
-            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
-            if (lf) { fprintf(lf, "[f0] after_cmdlist_execute before_rsx_flush\n"); fclose(lf); }
+        /* Execute per-frame deferred backdrop command list (1 hardware sceGxmExecuteCommandList) */
+        if (vrsx_cmdlist_is_valid(ring_cl)) {
+            vrsx_cmdlist_execute(ring_cl);
         }
 
         /* Execute PPU's big-endian NV4097 pushbuffer directly from XDR */
         vrsx_ps3_rsx_flush_and_reset(&bridge);
         uint64_t t_rsx1 = vppc_time_us();
 
-        if (frame == 0u) {
-            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
-            if (lf) { fprintf(lf, "[f0] after_rsx_flush before_flip\n"); fclose(lf); }
-        }
         vrsx_flip();
         vgxm_end_frame();
-        if (frame == 0u) {
-            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
-            if (lf) { fprintf(lf, "[f0] after_end_frame OK\n"); fclose(lf); }
-        }
         uint64_t t_swap1 = vppc_time_us();
 
         acc_ppu_us += (t_ppu1 - t_ppu0);
@@ -702,7 +690,7 @@ int main(void) {
         }
     }
 
-    if (static_ring_cl) vrsx_cmdlist_destroy(static_ring_cl);
+    if (ring_cl) vrsx_cmdlist_destroy(ring_cl);
     vrsx_ps3_bridge_shutdown(&bridge);
     if (spurs) vcell_spurs_destroy(spurs);
     vppc_dispatch_shutdown(&vppc_disp);
