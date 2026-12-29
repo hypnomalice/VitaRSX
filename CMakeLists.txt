@@ -43,7 +43,7 @@ target_include_directories(VitaRSX
 
 if(VITARSX_HOST_ONLY)
     target_compile_definitions(VitaRSX PUBLIC VITARSX_HOST_ONLY=1)
-    target_compile_options(VitaRSX PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+    target_compile_options(VitaRSX PRIVATE -Wall -Wextra -Werror -Wpedantic -Wno-unused-parameter)
     target_link_libraries(VitaRSX PUBLIC m)
 else()
     if(NOT TARGET VitaGXM::VitaGXM)
@@ -52,7 +52,8 @@ else()
     target_compile_options(VitaRSX PRIVATE
         -Wall -Wextra -Wno-unused-parameter
         -ffunction-sections -fdata-sections
-        -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
+        -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard
+        -fomit-frame-pointer -fno-math-errno -fno-trapping-math
     )
     target_link_libraries(VitaRSX PUBLIC
         VitaGXM::VitaGXM
@@ -106,7 +107,8 @@ if(VITARSX_HOST_ONLY AND VITARSX_BUILD_TESTS)
     foreach(t test_vrsx_fifo test_vrsx_tex test_vrsx_shader test_vrsx_vtx test_vrsx_render)
         add_executable(${t} tests/${t}.c)
         target_link_libraries(${t} PRIVATE VitaRSX)
-        target_compile_options(${t} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_options(${t} PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
 endif()

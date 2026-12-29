@@ -355,21 +355,31 @@ static void format_vp_src(const VrsxVpInsnInfo *inf, uint32_t op_idx, uint32_t c
 }
 
 static void format_fp_src(const VrsxFpInsnInfo *inf, uint32_t op_idx, const float cval[4],
-                          char out[160]) {
+                          uint32_t fp_f32_mask, char out[160]) {
     const VrsxShaderSrc *s = &inf->src[op_idx];
     char base[96];
 
     if (s->reg_type == FP_REG_CONST) {
-        snprintf(base, sizeof(base), "float4(%.6ff, %.6ff, %.6ff, %.6ff)",
-                 cval[0], cval[1], cval[2], cval[3]);
+        if (s->half_prec) {
+            snprintf(base, sizeof(base), "half4(%.6fh, %.6fh, %.6fh, %.6fh)",
+                     cval[0], cval[1], cval[2], cval[3]);
+        } else {
+            snprintf(base, sizeof(base), "float4(%.6ff, %.6ff, %.6ff, %.6ff)",
+                     cval[0], cval[1], cval[2], cval[3]);
+        }
     } else if (s->reg_type == FP_REG_INPUT) {
         if (inf->src_attr == 1u) {
-            snprintf(base, sizeof(base), "v_col0");
+            snprintf(base, sizeof(base), s->half_prec ? "(half4)v_col0" : "v_col0");
         } else {
-            snprintf(base, sizeof(base), "v_tex0");
+            snprintf(base, sizeof(base), s->half_prec ? "(half4)v_tex0" : "v_tex0");
         }
     } else {
-        snprintf(base, sizeof(base), "r[%u]", (unsigned)(s->reg_idx & 31u));
+        uint32_t idx = (uint32_t)(s->reg_idx & 31u);
+        if (s->half_prec && (fp_f32_mask & (1u << idx))) {
+            snprintf(base, sizeof(base), "(half4)r%u", idx);
+        } else {
+            snprintf(base, sizeof(base), "r%u", idx);
+        }
     }
 
     char swz[6];
@@ -545,6 +555,41 @@ int vrsx_vp_decompile_cg(const uint32_t (*insns)[4], uint32_t max_insns,
     return sb.overflow ? (int)VRSX_ERR_OUT_OF_MEMORY : (int)sb.len;
 }
 
+static uint32_t fp_opcode_src_count(uint8_t op) {
+    switch (op) {
+    case FP_OP_NOP: return 0u;
+    case FP_OP_MOV:
+    case FP_OP_FRC:
+    case FP_OP_FLR:
+    case FP_OP_RCP:
+    case FP_OP_RSQ:
+    case FP_OP_EX2:
+    case FP_OP_LG2:
+    case FP_OP_SIN:
+    case FP_OP_COS:
+    case FP_OP_NRM:
+    case FP_OP_TEX:
+    case FP_OP_TXP:
+    case FP_OP_TXB:
+    case FP_OP_KIL: return 1u;
+    case FP_OP_MUL:
+    case FP_OP_ADD:
+    case FP_OP_DP3:
+    case FP_OP_DP4:
+    case FP_OP_MIN:
+    case FP_OP_MAX:
+    case FP_OP_DST:
+    case FP_OP_SLT:
+    case FP_OP_SGE:
+    case FP_OP_SLE:
+    case FP_OP_SGT:
+    case FP_OP_SNE:
+    case FP_OP_SEQ:
+    case FP_OP_POW: return 2u;
+    default:        return 3u; /* MAD, LRP, TXD */
+    }
+}
+
 int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
                          char *out_buf, size_t out_cap, VrsxShaderInfo *out_info) {
     if (!raw_be_words || !out_buf || out_cap < 64u) return (int)VRSX_ERR_INVALID_ARG;
@@ -561,13 +606,11 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
             sb_appendf(&sb, "uniform sampler2D u_tex%u : TEXUNIT%u;\n", u, u);
         }
     }
-    sb_appendf(&sb, "\nfloat4 main(float4 v_col0 : COLOR0, float4 v_tex0 : TEXCOORD0) : COLOR {\n");
-    sb_appendf(&sb, "    float4 r[32];\n");
-    sb_appendf(&sb, "    r[0] = v_col0; r[1] = v_tex0;\n");
-
     uint32_t limit = (max_insns > 1024u) ? 1024u : max_insns;
-    /* Pre-scan touched FP temp registers so partial-mask writes never leave uninitialized lanes */
-    uint32_t fp_r_mask = 0u;
+    /* Pre-scan touched FP temp registers and NV47 precision bits (0=FP32, 1=FP16, 2=FX12) so we
+     * emit individual half4/float4 locals ONLY for registers in fp_r_mask instead of float4 r[32]. */
+    uint32_t fp_r_mask   = 1u; /* r0 always declared as output color */
+    uint32_t fp_f32_mask = 0u;
     {
         uint32_t s = 0u;
         while (s < limit) {
@@ -577,16 +620,43 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
             vrsx_fp_decode_insn(w, &inf);
             s++;
             if (inf.has_const && s < limit) s++;
-            if (inf.opcode != FP_OP_NOP) fp_r_mask |= (1u << (inf.dst_reg & 31u));
-            for (uint32_t k = 0; k < 3u; ++k) {
-                if (inf.src[k].reg_type == FP_REG_TEMP) fp_r_mask |= (1u << (inf.src[k].reg_idx & 31u));
+            if (inf.opcode != FP_OP_NOP && inf.opcode != FP_OP_KIL) {
+                uint32_t d = inf.dst_reg & 31u;
+                fp_r_mask |= (1u << d);
+                if (inf.precision == 0u) fp_f32_mask |= (1u << d);
+            }
+            uint32_t nsrc = fp_opcode_src_count(inf.opcode);
+            for (uint32_t k = 0; k < nsrc; ++k) {
+                if (inf.src[k].reg_type == FP_REG_TEMP) {
+                    uint32_t idx = inf.src[k].reg_idx & 31u;
+                    fp_r_mask |= (1u << idx);
+                    if (!inf.src[k].half_prec) fp_f32_mask |= (1u << idx);
+                    if (k == 0u && (inf.opcode == FP_OP_TEX || inf.opcode == FP_OP_TXP ||
+                                    inf.opcode == FP_OP_TXB || inf.opcode == FP_OP_TXD)) {
+                        fp_f32_mask |= (1u << idx); /* Keep UV coordinates FP32 */
+                    }
+                }
             }
             if (inf.is_end) break;
         }
     }
+
+    const bool out_is_half = ((fp_f32_mask & 1u) == 0u);
+    sb_appendf(&sb, "\n%s main(%s v_col0 : COLOR0, float4 v_tex0 : TEXCOORD0) : COLOR {\n",
+               out_is_half ? "half4" : "float4",
+               out_is_half ? "half4" : "float4");
+    sb_appendf(&sb, "    %s r0 = v_col0;\n", out_is_half ? "half4" : "float4");
+    if (fp_r_mask & 2u) {
+        if (fp_f32_mask & 2u) sb_appendf(&sb, "    float4 r1 = v_tex0;\n");
+        else                  sb_appendf(&sb, "    half4 r1 = (half4)v_tex0;\n");
+    }
     for (uint32_t k = 2u; k < 32u; ++k) {
         if (fp_r_mask & (1u << k)) {
-            sb_appendf(&sb, "    r[%u] = float4(0.0f, 0.0f, 0.0f, 0.0f);\n", k);
+            if (fp_f32_mask & (1u << k)) {
+                sb_appendf(&sb, "    float4 r%u = float4(0.0f, 0.0f, 0.0f, 0.0f);\n", k);
+            } else {
+                sb_appendf(&sb, "    half4 r%u = half4(0.0h, 0.0h, 0.0h, 0.0h);\n", k);
+            }
         }
     }
 
@@ -608,108 +678,111 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
 
         char wm[6], s0[160], s1[160], s2[160];
         format_wmask(inf.wmask, wm);
-        format_fp_src(&inf, 0u, cval, s0);
-        format_fp_src(&inf, 1u, cval, s1);
-        format_fp_src(&inf, 2u, cval, s2);
+        format_fp_src(&inf, 0u, cval, fp_f32_mask, s0);
+        format_fp_src(&inf, 1u, cval, fp_f32_mask, s1);
+        format_fp_src(&inf, 2u, cval, fp_f32_mask, s2);
         uint32_t dst = inf.dst_reg & 31u;
+        const bool dst_half = ((fp_f32_mask & (1u << dst)) == 0u) || (inf.precision >= 1u);
+        const char *vt = dst_half ? "half4" : "float4";
+        const char *hcast = dst_half ? "(half4)" : "";
         const char *sat_l = inf.saturate ? "saturate(" : "";
         const char *sat_r = inf.saturate ? ")" : "";
 
         switch (inf.opcode) {
         case FP_OP_MOV:
-            sb_appendf(&sb, "    r[%u].%s = %s(%s).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(%s).%s%s;\n", dst, wm, sat_l, hcast, s0, wm, sat_r);
             break;
         case FP_OP_MUL:
-            sb_appendf(&sb, "    r[%u].%s = %s(%s * %s).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(%s * %s).%s%s;\n", dst, wm, sat_l, hcast, s0, s1, wm, sat_r);
             break;
         case FP_OP_ADD:
-            sb_appendf(&sb, "    r[%u].%s = %s(%s + %s).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(%s + %s).%s%s;\n", dst, wm, sat_l, hcast, s0, s1, wm, sat_r);
             break;
         case FP_OP_MAD:
-            sb_appendf(&sb, "    r[%u].%s = %s(%s * %s + %s).%s%s;\n", dst, wm, sat_l, s0, s1, s2, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(%s * %s + %s).%s%s;\n", dst, wm, sat_l, hcast, s0, s1, s2, wm, sat_r);
             break;
         case FP_OP_DP3:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(dot((%s).xyz, (%s).xyz)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(dot((%s).xyz, (%s).xyz)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_DP4:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(dot(%s, %s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(dot(%s, %s)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_MIN:
-            sb_appendf(&sb, "    r[%u].%s = %smin(%s, %s).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%smin(%s, %s).%s%s;\n", dst, wm, sat_l, hcast, s0, s1, wm, sat_r);
             break;
         case FP_OP_MAX:
-            sb_appendf(&sb, "    r[%u].%s = %smax(%s, %s).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%smax(%s, %s).%s%s;\n", dst, wm, sat_l, hcast, s0, s1, wm, sat_r);
             break;
         case FP_OP_DST:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(1.0f, (%s).y * (%s).y, (%s).z, (%s).w).%s%s;\n",
-                       dst, wm, sat_l, s0, s1, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(1.0f, (%s).y * (%s).y, (%s).z, (%s).w).%s%s;\n",
+                       dst, wm, sat_l, vt, s0, s1, s0, s1, wm, sat_r);
             break;
         case FP_OP_SLT:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) < (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s((%s) < (%s)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_SGE:
-            sb_appendf(&sb, "    r[%u].%s = %sstep(%s, %s).%s%s;\n", dst, wm, sat_l, s1, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%sstep(%s, %s).%s%s;\n", dst, wm, sat_l, hcast, s1, s0, wm, sat_r);
             break;
         case FP_OP_SLE:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) <= (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s((%s) <= (%s)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_SGT:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) > (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s((%s) > (%s)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_SNE:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) != (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s((%s) != (%s)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_SEQ:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) == (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s((%s) == (%s)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_TXD:
-            sb_appendf(&sb, "    r[%u].%s = %stex2D(u_tex%u, (%s).xy, (%s).xy, (%s).xy).%s%s;\n",
-                       dst, wm, sat_l, inf.tex_unit & 15u, s0, s1, s2, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%stex2D(u_tex%u, (%s).xy, (%s).xy, (%s).xy).%s%s;\n",
+                       dst, wm, sat_l, hcast, inf.tex_unit & 15u, s0, s1, s2, wm, sat_r);
             break;
         case FP_OP_FRC:
-            sb_appendf(&sb, "    r[%u].%s = %sfrac(%s).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%sfrac(%s).%s%s;\n", dst, wm, sat_l, hcast, s0, wm, sat_r);
             break;
         case FP_OP_FLR:
-            sb_appendf(&sb, "    r[%u].%s = %sfloor(%s).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%sfloor(%s).%s%s;\n", dst, wm, sat_l, hcast, s0, wm, sat_r);
             break;
         case FP_OP_RCP:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(1.0f / (%s).x).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(1.0f / (%s).x).%s%s;\n", dst, wm, sat_l, vt, s0, wm, sat_r);
             break;
         case FP_OP_RSQ:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(rsqrt(abs((%s).x))).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(rsqrt(abs((%s).x))).%s%s;\n", dst, wm, sat_l, vt, s0, wm, sat_r);
             break;
         case FP_OP_EX2:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(exp2((%s).x)).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(exp2((%s).x)).%s%s;\n", dst, wm, sat_l, vt, s0, wm, sat_r);
             break;
         case FP_OP_LG2:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(log2(max(abs((%s).x), 1e-12f))).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(log2(max(abs((%s).x), 1e-12f))).%s%s;\n", dst, wm, sat_l, vt, s0, wm, sat_r);
             break;
         case FP_OP_SIN:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(sin((%s).x)).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(sin((%s).x)).%s%s;\n", dst, wm, sat_l, vt, s0, wm, sat_r);
             break;
         case FP_OP_COS:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(cos((%s).x)).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(cos((%s).x)).%s%s;\n", dst, wm, sat_l, vt, s0, wm, sat_r);
             break;
         case FP_OP_LRP:
-            sb_appendf(&sb, "    r[%u].%s = %slerp(%s, %s, %s).%s%s;\n", dst, wm, sat_l, s2, s1, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%slerp(%s, %s, %s).%s%s;\n", dst, wm, sat_l, hcast, s2, s1, s0, wm, sat_r);
             break;
         case FP_OP_NRM:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(normalize((%s).xyz), 1.0f).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(normalize((%s).xyz), 1.0f).%s%s;\n", dst, wm, sat_l, vt, s0, wm, sat_r);
             break;
         case FP_OP_POW:
-            sb_appendf(&sb, "    r[%u].%s = %sfloat4(pow(max((%s).x, 0.0f), (%s).x)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%s(pow(max((%s).x, 0.0f), (%s).x)).%s%s;\n", dst, wm, sat_l, vt, s0, s1, wm, sat_r);
             break;
         case FP_OP_TEX:
-            sb_appendf(&sb, "    r[%u].%s = %stex2D(u_tex%u, (%s).xy).%s%s;\n",
-                       dst, wm, sat_l, inf.tex_unit & 15u, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%stex2D(u_tex%u, (%s).xy).%s%s;\n",
+                       dst, wm, sat_l, hcast, inf.tex_unit & 15u, s0, wm, sat_r);
             break;
         case FP_OP_TXP:
-            sb_appendf(&sb, "    r[%u].%s = %stex2Dproj(u_tex%u, %s).%s%s;\n",
-                       dst, wm, sat_l, inf.tex_unit & 15u, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%stex2Dproj(u_tex%u, %s).%s%s;\n",
+                       dst, wm, sat_l, hcast, inf.tex_unit & 15u, s0, wm, sat_r);
             break;
         case FP_OP_TXB:
-            sb_appendf(&sb, "    r[%u].%s = %stex2Dbias(u_tex%u, %s).%s%s;\n",
-                       dst, wm, sat_l, inf.tex_unit & 15u, s0, wm, sat_r);
+            sb_appendf(&sb, "    r%u.%s = %s%stex2Dbias(u_tex%u, %s).%s%s;\n",
+                       dst, wm, sat_l, hcast, inf.tex_unit & 15u, s0, wm, sat_r);
             break;
         case FP_OP_KIL:
             sb_appendf(&sb, "    if (any((%s) < 0.0f)) discard;\n", s0);
@@ -720,7 +793,7 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
         if (inf.is_end) break;
     }
 
-    sb_appendf(&sb, "    return r[0];\n}\n");
+    sb_appendf(&sb, "    return r0;\n}\n");
     return sb.overflow ? (int)VRSX_ERR_OUT_OF_MEMORY : (int)sb.len;
 }
 

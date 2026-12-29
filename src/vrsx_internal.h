@@ -17,6 +17,10 @@ typedef struct {
     bool                 vp_dirty;
     bool                 fp_dirty;
     uint8_t              vp_noninc_lane;
+    uint32_t             tex_mem_gen;        /* Bumped on DMA/surface/L2 invalidation */
+    uint32_t             vbo_mem_gen;        /* Bumped on vertex cache invalidation / IO map */
+    uint32_t             vp_const_dirty_min; /* Inclusive min dirty VP constant slot */
+    uint32_t             vp_const_dirty_max; /* Exclusive max dirty VP constant slot */
 
     VrsxShaderMissFn     shader_miss_cb;
     void                *shader_miss_user;

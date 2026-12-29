@@ -134,13 +134,37 @@ int main(void) {
     VRSX_CHECK(fp_info.insn_count == 3u);
     VRSX_CHECK(fp_info.tex_mask == 1u);
     VRSX_CHECK(!fp_info.uses_kil);
+    VRSX_CHECK(strstr(cg, "float4 r[32]") == NULL); /* Individual register declarations only! */
     VRSX_CHECK(strstr(cg, "tex2D(u_tex0, (v_tex0).xy)") != NULL);
     VRSX_CHECK(strstr(cg, "saturate(") != NULL);
     VRSX_CHECK(strstr(cg, "float4(0.500000f, 0.250000f, 1.000000f, 1.000000f)") != NULL);
-    VRSX_CHECK(strstr(cg, "float4((r[0]) < (r[1]))") != NULL);
-    VRSX_CHECK(strstr(cg, "r[2] = float4(0.0f, 0.0f, 0.0f, 0.0f);") != NULL);
+    VRSX_CHECK(strstr(cg, "float4((r0) < (r1))") != NULL);
+    VRSX_CHECK(strstr(cg, "float4 r2 = float4(0.0f, 0.0f, 0.0f, 0.0f);") != NULL);
 
-    printf("[PASS] test_vrsx_shader (NV47 VP/FP bitfields, SLT, zero-init, inline consts, hash=0x%016llx)\n",
+    /* 2b. NV47 FP16 half_prec + precision=1 codegen: must emit half4 locals & half4 main, zero r[32] */
+    uint32_t fp16_raw[8];
+    memset(fp16_raw, 0, sizeof(fp16_raw));
+    /* slot 0: TEX r3.xyzw (precision=1 FP16), v_tex0 (INPUT attr=2, half_prec=0) */
+    uint32_t w0_t16 = (0x17u << 24) | (2u << 19) | (1u << 17) | (0u << 13) | (0xFu << 9) | (3u << 1) | 0u;
+    fp16_raw[0] = to_fp_raw_be(w0_t16);
+    fp16_raw[1] = to_fp_raw_be(pack_fp_src(1u, 0u, 0u, 1u, 2u, 3u, false, false, 0u));
+    /* slot 1: MUL_SAT r0.xyzw (precision=1 FP16), h3 (half_prec=1), h0 (half_prec=1) END=1 */
+    uint32_t w0_m16 = (1u << 31) | (0x02u << 24) | (1u << 17) | (0xFu << 9) | (0u << 1) | 1u;
+    fp16_raw[4] = to_fp_raw_be(w0_m16);
+    fp16_raw[5] = to_fp_raw_be(pack_fp_src(0u, 3u, 0u, 1u, 2u, 3u, false, false, 0u) | (1u << 8));
+    fp16_raw[6] = to_fp_raw_be(pack_fp_src(0u, 0u, 0u, 1u, 2u, 3u, false, false, 0u) | (1u << 8));
+
+    VrsxShaderInfo fp16_info;
+    len = vrsx_fp_decompile_cg(fp16_raw, 4u, cg, sizeof(cg), &fp16_info);
+    VRSX_CHECK(len > 0);
+    VRSX_CHECK(strstr(cg, "float4 r[32]") == NULL);
+    VRSX_CHECK(strstr(cg, "half4 main(") != NULL);
+    VRSX_CHECK(strstr(cg, "half4 r0 = v_col0;") != NULL);
+    VRSX_CHECK(strstr(cg, "half4 r3 = half4(0.0h, 0.0h, 0.0h, 0.0h);") != NULL);
+    VRSX_CHECK(strstr(cg, "r1 =") == NULL); /* Untouched register r1 omitted! */
+    VRSX_CHECK(strstr(cg, "r2 =") == NULL); /* Untouched register r2 omitted! */
+
+    printf("[PASS] test_vrsx_shader (NV47 VP/FP bitfields, SLT, half4 FP16 codegen, per-reg decls, hash=0x%016llx)\n",
            (unsigned long long)fp_info.hash);
     return 0;
 }

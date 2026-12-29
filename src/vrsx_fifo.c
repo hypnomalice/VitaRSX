@@ -17,6 +17,8 @@ VrsxResult vrsx_map_io_memory(void *host_ptr, uint32_t io_offset, size_t size_by
     for (uint32_t i = 0; i < page_count; ++i) {
         g_vrsx.io_pages[first_page + i] = base + ((size_t)i << VRSX_IO_PAGE_SHIFT);
     }
+    g_vrsx.tex_mem_gen++;
+    g_vrsx.vbo_mem_gen++;
     return VRSX_OK;
 }
 
@@ -34,6 +36,8 @@ VrsxResult vrsx_unmap_io_memory(uint32_t io_offset, size_t size_bytes) {
     for (uint32_t i = 0; i < page_count; ++i) {
         g_vrsx.io_pages[first_page + i] = NULL;
     }
+    g_vrsx.tex_mem_gen++;
+    g_vrsx.vbo_mem_gen++;
     return VRSX_OK;
 }
 
@@ -178,6 +182,8 @@ static void exec_method(uint32_t method, uint32_t val, bool non_inc,
         uint32_t slot = st->vp_const_load_slot + (word_idx >> 2);
         if (slot < VRSX_MAX_VP_CONSTANTS) {
             st->vp_constants[slot][lane] = vrsx_u32_to_f32(val);
+            if (slot < g_vrsx.vp_const_dirty_min)      g_vrsx.vp_const_dirty_min = slot;
+            if (slot + 1u > g_vrsx.vp_const_dirty_max) g_vrsx.vp_const_dirty_max = slot + 1u;
         }
         return;
     }
@@ -206,12 +212,15 @@ static void exec_method(uint32_t method, uint32_t val, bool non_inc,
         break;
     case VRSX_NV4097_SET_SURFACE_COLOR_AOFFSET:
         st->surface.color_offset[0] = val;
+        g_vrsx.tex_mem_gen++;
         break;
     case VRSX_NV4097_SET_SURFACE_ZETA_OFFSET:
         st->surface.zeta_offset = val;
+        g_vrsx.tex_mem_gen++;
         break;
     case VRSX_NV4097_SET_SURFACE_COLOR_BOFFSET:
         st->surface.color_offset[1] = val;
+        g_vrsx.tex_mem_gen++;
         break;
     case VRSX_NV4097_SET_SURFACE_PITCH_B:
         st->surface.color_pitch[1] = val;
@@ -349,6 +358,14 @@ static void exec_method(uint32_t method, uint32_t val, bool non_inc,
         break;
     case VRSX_NV4097_SET_SEMAPHORE_OFFSET:
         st->semaphore_offset = val;
+        break;
+    case 0x1D60u: /* NV4097_INVALIDATE_L2 (texture / memory cache invalidation) */
+    case 0x0300u: /* NV0039 DMA transfer buffer notify */
+        g_vrsx.tex_mem_gen++;
+        break;
+    case 0x1710u: /* NV4097_INVALIDATE_VERTEX_CACHE_FILE */
+    case 0x1714u: /* NV4097_INVALIDATE_VERTEX_FILE */
+        g_vrsx.vbo_mem_gen++;
         break;
     case VRSX_NV4097_BACK_END_WRITE_SEMAPHORE:
         if (cbs && cbs->on_semaphore_release) {

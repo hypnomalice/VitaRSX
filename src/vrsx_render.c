@@ -33,6 +33,10 @@ void vrsx_reset_state(void) {
     g_vrsx.state.blend_op_a        = VRSX_BLEND_OP_ADD;
     g_vrsx.state.cull_face         = 0x0405u; /* GL_BACK */
     g_vrsx.state.front_face        = 0x0901u; /* GL_CCW */
+    g_vrsx.tex_mem_gen++;
+    g_vrsx.vbo_mem_gen++;
+    g_vrsx.vp_const_dirty_min      = 0u;
+    g_vrsx.vp_const_dirty_max      = VRSX_MAX_VP_CONSTANTS;
 }
 
 VrsxResult vrsx_init(const VrsxDesc *desc) {
@@ -137,6 +141,10 @@ void vrsx_host_set_draw_callback(VrsxHostDrawFn fn, void *user) {
 
 #define VRSX_PIPE_CACHE_CAP 64u
 
+#define VRSX_PIPE_HT_SIZE 256u
+#define VRSX_VBO_CACHE_CAP 64u
+#define VRSX_VBO_HT_SIZE  256u
+
 typedef struct {
     bool         in_use;
     uint32_t     offset;
@@ -144,6 +152,7 @@ typedef struct {
     uint8_t      format;
     uint16_t     width, height;
     uint32_t     pitch;
+    uint32_t     mem_gen;
     uint64_t     content_hash;
     uint64_t     last_frame;
     VgxmTexture *tex;
@@ -165,17 +174,47 @@ typedef struct {
     VgxmUniform   u_vc;
 } VrsxPipeSlot;
 
+typedef struct {
+    uint32_t offsets[4];
+    uint32_t fmt_sig[4]; /* (location<<24) | (stride<<16) | (size<<8) | type */
+    uint32_t min_vtx;
+    uint32_t vtx_count;
+} VrsxVboKey;
+
+typedef struct {
+    bool        in_use;
+    VrsxVboKey  key;
+    uint32_t    mem_gen;
+    uint64_t    last_frame;
+    VgxmBuffer *buf;
+} VrsxVboSlot;
+
 static struct {
     VrsxTexCacheSlot *tex_cache;
     uint32_t          tex_cap;
+    int32_t          *tex_ht;
+    uint32_t          tex_ht_mask;
+
     VrsxPipeSlot      pipe_cache[VRSX_PIPE_CACHE_CAP];
+    int16_t           pipe_ht[VRSX_PIPE_HT_SIZE];
+
+    VrsxVboSlot       vbo_cache[VRSX_VBO_CACHE_CAP];
+    int16_t           vbo_ht[VRSX_VBO_HT_SIZE];
+
     uint64_t          frame_id;
     bool              pass_active;
+
+    /* Fast last-bound pipeline & VP constant uniform shadow cache */
+    VrsxPipeSlot     *last_pslot;
+    uint32_t          last_max_const;
+    VgxmPipeline     *last_bound_pipe;
 
     /* Persistent scratch buffers (avoids Vita thread stack overflow & per-draw heap thrash) */
     char              cg_scratch[8192];
     uint32_t         *idx_scratch;
     uint32_t          idx_scratch_cap;
+    VrsxStdVertex    *vbo_unpack_scratch;
+    uint32_t          vbo_unpack_cap;
 
     /* Cached VP/FP analysis (recomputed only when microcode/program binding changes) */
     bool              vp_info_valid;
@@ -185,6 +224,70 @@ static struct {
     uint32_t          fp_cached_off;
     VrsxShaderInfo    fp_info_cache;
 } s_hw;
+
+static uint32_t hash_tex_slot_key(uint8_t loc, uint32_t off, uint8_t fmt,
+                                  uint16_t w, uint16_t h, uint32_t pitch) {
+    uint64_t k = ((uint64_t)off | ((uint64_t)loc << 32)) * 0x9E3779B97F4A7C15ULL;
+    k ^= (((uint64_t)w) | ((uint64_t)h << 16) | ((uint64_t)fmt << 32) | ((uint64_t)pitch << 40)) * 0xBF58476D1CE4E5B9ULL;
+    k ^= k >> 31;
+    return (uint32_t)k;
+}
+
+static void tex_ht_rebuild(void) {
+    if (!s_hw.tex_ht) return;
+    uint32_t mask = s_hw.tex_ht_mask;
+    memset(s_hw.tex_ht, -1, (size_t)(mask + 1u) * sizeof(int32_t));
+    for (uint32_t i = 0; i < s_hw.tex_cap; ++i) {
+        const VrsxTexCacheSlot *e = &s_hw.tex_cache[i];
+        if (!e->in_use) continue;
+        uint32_t h = hash_tex_slot_key(e->location, e->offset, e->format, e->width, e->height, e->pitch) & mask;
+        for (uint32_t p = 0; p <= mask; ++p) {
+            if (s_hw.tex_ht[h] < 0) { s_hw.tex_ht[h] = (int32_t)i; break; }
+            h = (h + 1u) & mask;
+        }
+    }
+}
+
+static uint32_t hash_pipe_key(const VrsxPipeKey *k) {
+    uint64_t h = k->vp_hash ^ (k->fp_hash * 0x9E3779B97F4A7C15ULL);
+    h ^= ((uint64_t)k->blend_key | ((uint64_t)k->color_mask << 32) | ((uint64_t)k->use_u32_idx << 40)) * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 32;
+    return (uint32_t)h;
+}
+
+static void pipe_ht_rebuild(void) {
+    memset(s_hw.pipe_ht, -1, sizeof(s_hw.pipe_ht));
+    for (uint32_t i = 0; i < VRSX_PIPE_CACHE_CAP; ++i) {
+        if (!s_hw.pipe_cache[i].in_use) continue;
+        uint32_t h = hash_pipe_key(&s_hw.pipe_cache[i].key) & (VRSX_PIPE_HT_SIZE - 1u);
+        for (uint32_t p = 0; p < VRSX_PIPE_HT_SIZE; ++p) {
+            if (s_hw.pipe_ht[h] < 0) { s_hw.pipe_ht[h] = (int16_t)i; break; }
+            h = (h + 1u) & (VRSX_PIPE_HT_SIZE - 1u);
+        }
+    }
+}
+
+static uint32_t hash_vbo_key(const VrsxVboKey *k) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    const uint32_t *w = (const uint32_t *)k;
+    for (size_t i = 0; i < sizeof(*k) / sizeof(uint32_t); ++i) {
+        h ^= (uint64_t)w[i];
+        h *= 0x100000001B3ULL;
+    }
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+static void vbo_ht_rebuild(void) {
+    memset(s_hw.vbo_ht, -1, sizeof(s_hw.vbo_ht));
+    for (uint32_t i = 0; i < VRSX_VBO_CACHE_CAP; ++i) {
+        if (!s_hw.vbo_cache[i].in_use) continue;
+        uint32_t h = hash_vbo_key(&s_hw.vbo_cache[i].key) & (VRSX_VBO_HT_SIZE - 1u);
+        for (uint32_t p = 0; p < VRSX_VBO_HT_SIZE; ++p) {
+            if (s_hw.vbo_ht[h] < 0) { s_hw.vbo_ht[h] = (int16_t)i; break; }
+            h = (h + 1u) & (VRSX_VBO_HT_SIZE - 1u);
+        }
+    }
+}
 
 static VgxmDepthFunc map_depth_func(uint16_t f) {
     switch (f) {
@@ -284,9 +387,21 @@ static VgxmFilter map_filter(uint8_t f) {
 
 VrsxResult vrsx_backend_init(void) {
     memset(&s_hw, 0, sizeof(s_hw));
-    s_hw.tex_cap = g_vrsx.desc.max_tex_cache;
+    s_hw.tex_cap = g_vrsx.desc.max_tex_cache ? g_vrsx.desc.max_tex_cache : 128u;
     s_hw.tex_cache = (VrsxTexCacheSlot *)calloc(s_hw.tex_cap, sizeof(VrsxTexCacheSlot));
     if (!s_hw.tex_cache) return VRSX_ERR_OUT_OF_MEMORY;
+    uint32_t ht_sz = 256u;
+    while (ht_sz < s_hw.tex_cap * 2u) ht_sz <<= 1u;
+    s_hw.tex_ht = (int32_t *)malloc((size_t)ht_sz * sizeof(int32_t));
+    if (!s_hw.tex_ht) {
+        free(s_hw.tex_cache);
+        s_hw.tex_cache = NULL;
+        return VRSX_ERR_OUT_OF_MEMORY;
+    }
+    s_hw.tex_ht_mask = ht_sz - 1u;
+    memset(s_hw.tex_ht,  -1, (size_t)ht_sz * sizeof(int32_t));
+    memset(s_hw.pipe_ht, -1, sizeof(s_hw.pipe_ht));
+    memset(s_hw.vbo_ht,  -1, sizeof(s_hw.vbo_ht));
     return VRSX_OK;
 }
 
@@ -300,6 +415,11 @@ void vrsx_backend_shutdown(void) {
             vgxm_pipeline_destroy(s_hw.pipe_cache[i].pipe);
         }
     }
+    for (uint32_t i = 0; i < VRSX_VBO_CACHE_CAP; ++i) {
+        if (s_hw.vbo_cache[i].in_use && s_hw.vbo_cache[i].buf) {
+            vgxm_buffer_destroy(s_hw.vbo_cache[i].buf);
+        }
+    }
     if (s_hw.tex_cache) {
         for (uint32_t i = 0; i < s_hw.tex_cap; ++i) {
             if (s_hw.tex_cache[i].in_use && s_hw.tex_cache[i].tex) {
@@ -308,7 +428,9 @@ void vrsx_backend_shutdown(void) {
         }
         free(s_hw.tex_cache);
     }
+    free(s_hw.tex_ht);
     free(s_hw.idx_scratch);
+    free(s_hw.vbo_unpack_scratch);
     memset(&s_hw, 0, sizeof(s_hw));
 }
 
@@ -337,25 +459,59 @@ static VgxmTexture *resolve_rsx_texture(const VrsxTextureState *ts) {
     }
     if (required_bytes == 0u || required_bytes > avail) return NULL;
 
-    uint64_t chash = vrsx_tex_hash_bytes(src, required_bytes);
+    /* O(1) open-addressed lookup + dirty-generation gating (avoids re-hashing up to 1 MiB
+     * of texture bytes per draw unless RSX DMA / surface transfer / L2 invalidation occurred). */
+    const uint32_t mask = s_hw.tex_ht_mask;
+    uint32_t hslot = hash_tex_slot_key(ts->location, ts->offset, ts->format, ts->width, ts->height, ts->pitch) & mask;
+    int32_t matched_idx = -1;
+    uint64_t chash = 0u;
+    bool chash_valid = false;
+    for (uint32_t p = 0; p <= mask; ++p) {
+        int32_t idx = s_hw.tex_ht[hslot];
+        if (idx < 0) break;
+        VrsxTexCacheSlot *e = &s_hw.tex_cache[idx];
+        if (e->in_use && e->offset == ts->offset && e->location == ts->location &&
+            e->format == ts->format && e->width == ts->width && e->height == ts->height &&
+            e->pitch == ts->pitch) {
+            if (e->mem_gen == g_vrsx.tex_mem_gen) {
+                matched_idx = idx;
+                break;
+            }
+            if (!chash_valid) {
+                chash = vrsx_tex_hash_bytes(src, required_bytes);
+                chash_valid = true;
+            }
+            if (e->content_hash == chash) {
+                e->mem_gen = g_vrsx.tex_mem_gen;
+                matched_idx = idx;
+                break;
+            }
+        }
+        hslot = (hslot + 1u) & mask;
+    }
+
+    if (matched_idx >= 0) {
+        VrsxTexCacheSlot *e = &s_hw.tex_cache[matched_idx];
+        e->last_frame = s_hw.frame_id;
+        vgxm_texture_set_sampler(e->tex, map_filter(ts->min_filter), map_filter(ts->mag_filter),
+                                 map_wrap(ts->wrap_s), map_wrap(ts->wrap_t));
+        g_vrsx.stats.tex_cache_hits++;
+        return e->tex;
+    }
+
+    if (!chash_valid) {
+        chash = vrsx_tex_hash_bytes(src, required_bytes);
+    }
 
     uint32_t evict = 0u;
     uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0; i < s_hw.tex_cap; ++i) {
         VrsxTexCacheSlot *e = &s_hw.tex_cache[i];
-        if (e->in_use && e->offset == ts->offset && e->location == ts->location &&
-            e->format == ts->format && e->width == ts->width && e->height == ts->height &&
-            e->pitch == ts->pitch && e->content_hash == chash) {
-            e->last_frame = s_hw.frame_id;
-            vgxm_texture_set_sampler(e->tex, map_filter(ts->min_filter), map_filter(ts->mag_filter),
-                                     map_wrap(ts->wrap_s), map_wrap(ts->wrap_t));
-            g_vrsx.stats.tex_cache_hits++;
-            return e->tex;
-        }
         if (!e->in_use) {
             evict = i;
-            oldest = 0u;
-        } else if (e->last_frame < oldest) {
+            break;
+        }
+        if (e->last_frame < oldest) {
             oldest = e->last_frame;
             evict = i;
         }
@@ -429,7 +585,8 @@ static VgxmTexture *resolve_rsx_texture(const VrsxTextureState *ts) {
 
     if (!gpu) return NULL;
     VrsxTexCacheSlot *slot = &s_hw.tex_cache[evict];
-    if (slot->in_use && slot->tex) vgxm_texture_destroy(slot->tex);
+    bool was_used = slot->in_use;
+    if (was_used && slot->tex) vgxm_texture_destroy(slot->tex);
     slot->in_use       = true;
     slot->offset       = ts->offset;
     slot->location     = ts->location;
@@ -437,9 +594,15 @@ static VgxmTexture *resolve_rsx_texture(const VrsxTextureState *ts) {
     slot->width        = ts->width;
     slot->height       = ts->height;
     slot->pitch        = ts->pitch;
+    slot->mem_gen      = g_vrsx.tex_mem_gen;
     slot->content_hash = chash;
     slot->last_frame   = s_hw.frame_id;
     slot->tex          = gpu;
+    if (was_used) {
+        tex_ht_rebuild();
+    } else {
+        s_hw.tex_ht[hslot] = (int32_t)evict;
+    }
     return gpu;
 }
 
@@ -447,6 +610,28 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
                                       uint32_t *out_max_const) {
     *out_max_const = 0u;
     if (st->vp_insn_count == 0u) return NULL;
+
+    uint32_t bkey = st->blend_enable
+        ? (1u | (encode_blend_factor(st->blend_sfactor_rgb) << 1)
+              | (encode_blend_factor(st->blend_dfactor_rgb) << 5)
+              | (encode_blend_factor(st->blend_sfactor_a)   << 9)
+              | (encode_blend_factor(st->blend_dfactor_a)   << 13)
+              | (encode_blend_op(st->blend_op_rgb)          << 17)
+              | (encode_blend_op(st->blend_op_a)            << 20))
+        : 0u;
+    uint8_t cmask = map_color_mask(st->color_mask);
+
+    /* Fast path: when VP/FP/pipeline state is unchanged, skip shader_lookup_cb and hash lookup */
+    if (s_hw.last_pslot && s_hw.vp_info_valid && !g_vrsx.vp_dirty &&
+        s_hw.fp_info_valid && !g_vrsx.fp_dirty &&
+        s_hw.fp_cached_loc == st->fp_location && s_hw.fp_cached_off == st->fp_offset &&
+        s_hw.last_pslot->key.blend_key == bkey &&
+        s_hw.last_pslot->key.color_mask == cmask &&
+        s_hw.last_pslot->key.use_u32_idx == use_u32_idx) {
+        s_hw.last_pslot->last_frame = s_hw.frame_id;
+        *out_max_const = s_hw.last_max_const;
+        return s_hw.last_pslot;
+    }
 
     if (!s_hw.vp_info_valid || g_vrsx.vp_dirty) {
         if (vrsx_vp_analyze(st->vp_ucode, st->vp_insn_count, &s_hw.vp_info_cache) != VRSX_OK) {
@@ -457,7 +642,51 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
         g_vrsx.vp_dirty = false;
     }
     const VrsxShaderInfo *vp_info = &s_hw.vp_info_cache;
-    *out_max_const = vp_info->max_const ? vp_info->max_const : 4u;
+    uint32_t max_const = vp_info->max_const ? vp_info->max_const : 4u;
+    *out_max_const = max_const;
+
+    uint64_t fp_hash = 0u;
+    size_t fp_avail = 0u;
+    const uint32_t *fp_words = (const uint32_t *)vrsx_addr_to_host(st->fp_location, st->fp_offset, &fp_avail);
+    uint32_t max_fp_insns = (fp_words && fp_avail >= 16u) ? (uint32_t)(fp_avail / 16u) : 0u;
+    if (max_fp_insns > 0u) {
+        if (!s_hw.fp_info_valid || g_vrsx.fp_dirty ||
+            s_hw.fp_cached_loc != st->fp_location || s_hw.fp_cached_off != st->fp_offset) {
+            if (vrsx_fp_analyze(fp_words, max_fp_insns, &s_hw.fp_info_cache) == VRSX_OK) {
+                s_hw.fp_info_valid = true;
+                s_hw.fp_cached_loc = st->fp_location;
+                s_hw.fp_cached_off = st->fp_offset;
+                g_vrsx.fp_dirty    = false;
+            } else {
+                s_hw.fp_info_valid = false;
+            }
+        }
+        if (s_hw.fp_info_valid) fp_hash = s_hw.fp_info_cache.hash;
+    }
+    if (!s_hw.fp_info_valid || fp_hash == 0u) return NULL;
+
+    VrsxPipeKey key;
+    memset(&key, 0, sizeof(key));
+    key.vp_hash     = vp_info->hash;
+    key.fp_hash     = fp_hash;
+    key.blend_key   = bkey;
+    key.color_mask  = cmask;
+    key.use_u32_idx = use_u32_idx;
+
+    /* O(1) pipeline hash lookup BEFORE invoking shader_lookup_cb */
+    uint32_t ph = hash_pipe_key(&key) & (VRSX_PIPE_HT_SIZE - 1u);
+    for (uint32_t p = 0; p < VRSX_PIPE_HT_SIZE; ++p) {
+        int16_t idx = s_hw.pipe_ht[ph];
+        if (idx < 0) break;
+        VrsxPipeSlot *ps = &s_hw.pipe_cache[idx];
+        if (ps->in_use && memcmp(&ps->key, &key, sizeof(key)) == 0) {
+            ps->last_frame     = s_hw.frame_id;
+            s_hw.last_pslot    = ps;
+            s_hw.last_max_const = max_const;
+            return ps;
+        }
+        ph = (ph + 1u) & (VRSX_PIPE_HT_SIZE - 1u);
+    }
 
     VgxmShader *vs = g_vrsx.shader_lookup_cb
         ? g_vrsx.shader_lookup_cb(true, vp_info->hash, g_vrsx.shader_lookup_user) : NULL;
@@ -477,40 +706,19 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
         }
     }
 
-    VgxmShader *fs = NULL;
-    uint64_t fp_hash = 0u;
-    size_t fp_avail = 0u;
-    const uint32_t *fp_words = (const uint32_t *)vrsx_addr_to_host(st->fp_location, st->fp_offset, &fp_avail);
-    if (fp_words && fp_avail >= 16u) {
-        uint32_t max_fp_insns = (uint32_t)(fp_avail / 16u);
-        if (!s_hw.fp_info_valid || g_vrsx.fp_dirty ||
-            s_hw.fp_cached_loc != st->fp_location || s_hw.fp_cached_off != st->fp_offset) {
-            if (vrsx_fp_analyze(fp_words, max_fp_insns, &s_hw.fp_info_cache) == VRSX_OK) {
-                s_hw.fp_info_valid = true;
-                s_hw.fp_cached_loc = st->fp_location;
-                s_hw.fp_cached_off = st->fp_offset;
-                g_vrsx.fp_dirty    = false;
-            } else {
-                s_hw.fp_info_valid = false;
-            }
-        }
-        if (s_hw.fp_info_valid) {
-            fp_hash = s_hw.fp_info_cache.hash;
-            fs = g_vrsx.shader_lookup_cb
-                ? g_vrsx.shader_lookup_cb(false, fp_hash, g_vrsx.shader_lookup_user) : NULL;
-            if (fs) {
-                g_vrsx.stats.shader_hits++;
-            } else {
-                g_vrsx.stats.shader_misses++;
-                if (g_vrsx.shader_miss_cb) {
-                    int len = vrsx_fp_decompile_cg(fp_words, max_fp_insns,
-                                                   s_hw.cg_scratch, sizeof(s_hw.cg_scratch), NULL);
-                    if (len > 0) {
-                        g_vrsx.shader_miss_cb(false, fp_hash, s_hw.cg_scratch, (size_t)len, g_vrsx.shader_miss_user);
-                        if (g_vrsx.shader_lookup_cb) {
-                            fs = g_vrsx.shader_lookup_cb(false, fp_hash, g_vrsx.shader_lookup_user);
-                        }
-                    }
+    VgxmShader *fs = g_vrsx.shader_lookup_cb
+        ? g_vrsx.shader_lookup_cb(false, fp_hash, g_vrsx.shader_lookup_user) : NULL;
+    if (fs) {
+        g_vrsx.stats.shader_hits++;
+    } else {
+        g_vrsx.stats.shader_misses++;
+        if (g_vrsx.shader_miss_cb && fp_words && max_fp_insns > 0u) {
+            int len = vrsx_fp_decompile_cg(fp_words, max_fp_insns,
+                                           s_hw.cg_scratch, sizeof(s_hw.cg_scratch), NULL);
+            if (len > 0) {
+                g_vrsx.shader_miss_cb(false, fp_hash, s_hw.cg_scratch, (size_t)len, g_vrsx.shader_miss_user);
+                if (g_vrsx.shader_lookup_cb) {
+                    fs = g_vrsx.shader_lookup_cb(false, fp_hash, g_vrsx.shader_lookup_user);
                 }
             }
         }
@@ -518,35 +726,15 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
 
     if (!vs || !fs) return NULL;
 
-    uint32_t bkey = st->blend_enable
-        ? (1u | (encode_blend_factor(st->blend_sfactor_rgb) << 1)
-              | (encode_blend_factor(st->blend_dfactor_rgb) << 5)
-              | (encode_blend_factor(st->blend_sfactor_a)   << 9)
-              | (encode_blend_factor(st->blend_dfactor_a)   << 13)
-              | (encode_blend_op(st->blend_op_rgb)          << 17)
-              | (encode_blend_op(st->blend_op_a)            << 20))
-        : 0u;
-
-    VrsxPipeKey key;
-    memset(&key, 0, sizeof(key));
-    key.vp_hash     = vp_info->hash;
-    key.fp_hash     = fp_hash;
-    key.blend_key   = bkey;
-    key.color_mask  = map_color_mask(st->color_mask);
-    key.use_u32_idx = use_u32_idx;
-
     uint32_t evict = 0u;
     uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0; i < VRSX_PIPE_CACHE_CAP; ++i) {
         VrsxPipeSlot *p = &s_hw.pipe_cache[i];
-        if (p->in_use && memcmp(&p->key, &key, sizeof(key)) == 0) {
-            p->last_frame = s_hw.frame_id;
-            return p;
-        }
         if (!p->in_use) {
             evict = i;
-            oldest = 0u;
-        } else if (p->last_frame < oldest) {
+            break;
+        }
+        if (p->last_frame < oldest) {
             oldest = p->last_frame;
             evict = i;
         }
@@ -599,32 +787,152 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
     if (!pipe) return NULL;
 
     VrsxPipeSlot *slot = &s_hw.pipe_cache[evict];
-    if (slot->in_use && slot->pipe) vgxm_pipeline_destroy(slot->pipe);
+    bool was_used = slot->in_use;
+    if (was_used && slot->pipe) {
+        if (s_hw.last_pslot == slot) s_hw.last_pslot = NULL;
+        if (s_hw.last_bound_pipe == slot->pipe) s_hw.last_bound_pipe = NULL;
+        vgxm_pipeline_destroy(slot->pipe);
+    }
     slot->in_use     = true;
     slot->key        = key;
     slot->last_frame = s_hw.frame_id;
     slot->pipe       = pipe;
     slot->u_vc       = vgxm_shader_uniform(vs, "u_vc");
+    if (was_used) {
+        pipe_ht_rebuild();
+    } else {
+        s_hw.pipe_ht[ph] = (int16_t)evict;
+    }
+    s_hw.last_pslot     = slot;
+    s_hw.last_max_const = max_const;
     return slot;
+}
+
+static const void *resolve_or_unpack_vbo(const VrsxState *st, uint32_t min_vtx, uint32_t vtx_count) {
+    /* Build static VBO cache key from the 4 active RSX semantic attributes */
+    uint32_t s_pos = 0u;
+    uint32_t s_nrm = (st->attribs[2].size > 0u) ? 2u : 1u;
+    uint32_t s_col = (st->attribs[3].size > 0u) ? 3u : ((s_nrm != 2u) ? 2u : 4u);
+    uint32_t s_tex = (st->attribs[8].size > 0u) ? 8u : ((s_col != 3u) ? 3u : 9u);
+    uint32_t slots[4] = { s_pos, s_nrm, s_col, s_tex };
+
+    VrsxVboKey key;
+    memset(&key, 0, sizeof(key));
+    for (int k = 0; k < 4; ++k) {
+        const VrsxVertexAttrib *a = &st->attribs[slots[k]];
+        key.offsets[k] = a->offset;
+        key.fmt_sig[k] = ((uint32_t)a->location << 24) |
+                         ((uint32_t)a->stride << 16) |
+                         ((uint32_t)a->size << 8) |
+                         (uint32_t)a->type;
+    }
+    key.min_vtx   = min_vtx;
+    key.vtx_count = vtx_count;
+
+    uint32_t vh = hash_vbo_key(&key) & (VRSX_VBO_HT_SIZE - 1u);
+    int32_t stale_slot = -1;
+    for (uint32_t p = 0; p < VRSX_VBO_HT_SIZE; ++p) {
+        int16_t idx = s_hw.vbo_ht[vh];
+        if (idx < 0) break;
+        VrsxVboSlot *e = &s_hw.vbo_cache[idx];
+        if (e->in_use && memcmp(&e->key, &key, sizeof(key)) == 0) {
+            if (e->mem_gen == g_vrsx.vbo_mem_gen && e->buf) {
+                e->last_frame = s_hw.frame_id;
+                return vgxm_buffer_ptr(e->buf);
+            }
+            stale_slot = idx;
+            break;
+        }
+        vh = (vh + 1u) & (VRSX_VBO_HT_SIZE - 1u);
+    }
+
+    /* Static VBO cache miss: unpack into scratch and upload to resident GPU buffer (<=65536 verts) */
+    if (vtx_count <= 65536u) {
+        if (vtx_count > s_hw.vbo_unpack_cap) {
+            VrsxStdVertex *nb = (VrsxStdVertex *)realloc(s_hw.vbo_unpack_scratch,
+                                                         (size_t)vtx_count * sizeof(VrsxStdVertex));
+            if (nb) {
+                s_hw.vbo_unpack_scratch = nb;
+                s_hw.vbo_unpack_cap     = vtx_count;
+            }
+        }
+        if (s_hw.vbo_unpack_scratch && s_hw.vbo_unpack_cap >= vtx_count) {
+            if (vrsx_vtx_unpack_std(st, min_vtx, vtx_count, s_hw.vbo_unpack_scratch) != VRSX_OK) {
+                return NULL;
+            }
+            VgxmBufferDesc bd = {
+                (size_t)vtx_count * sizeof(VrsxStdVertex),
+                16u,
+                VGXM_MEM_CDRAM,
+                s_hw.vbo_unpack_scratch
+            };
+            VgxmBuffer *buf = vgxm_buffer_create(&bd);
+            if (!buf && g_vrsx.desc.use_lpddr_fallback) {
+                bd.domain = VGXM_MEM_LPDDR;
+                buf = vgxm_buffer_create(&bd);
+            }
+            if (buf) {
+                uint32_t evict = 0u;
+                bool was_used = false;
+                if (stale_slot >= 0) {
+                    evict = (uint32_t)stale_slot;
+                    was_used = true;
+                } else {
+                    uint64_t oldest = UINT64_MAX;
+                    for (uint32_t i = 0; i < VRSX_VBO_CACHE_CAP; ++i) {
+                        if (!s_hw.vbo_cache[i].in_use) { evict = i; was_used = false; break; }
+                        if (s_hw.vbo_cache[i].last_frame < oldest) {
+                            oldest = s_hw.vbo_cache[i].last_frame;
+                            evict = i;
+                            was_used = true;
+                        }
+                    }
+                }
+                VrsxVboSlot *slot = &s_hw.vbo_cache[evict];
+                if (slot->in_use && slot->buf) vgxm_buffer_destroy(slot->buf);
+                slot->in_use     = true;
+                slot->key        = key;
+                slot->mem_gen    = g_vrsx.vbo_mem_gen;
+                slot->last_frame = s_hw.frame_id;
+                slot->buf        = buf;
+                if (was_used) {
+                    vbo_ht_rebuild();
+                } else {
+                    s_hw.vbo_ht[vh] = (int16_t)evict;
+                }
+                return vgxm_buffer_ptr(buf);
+            }
+        }
+    }
+
+    /* Fallback: unpack directly into transient ring */
+    VrsxStdVertex *tv = (VrsxStdVertex *)vgxm_alloc_transient((size_t)vtx_count * sizeof(VrsxStdVertex), 16u);
+    if (!tv) return NULL;
+    if (vrsx_vtx_unpack_std(st, min_vtx, vtx_count, tv) != VRSX_OK) return NULL;
+    return tv;
 }
 
 void vrsx_backend_on_clear(uint32_t mask, const VrsxState *state, void *user) {
     (void)user;
-    if (s_hw.pass_active) {
-        vgxm_end_pass();
-        s_hw.pass_active = false;
-    }
     VgxmClear cl;
     memset(&cl, 0, sizeof(cl));
-    cl.clear_color = (mask & 0xF0u) != 0u;
+    cl.clear_color   = (mask & 0xF0u) != 0u;
     cl.a = (float)((state->clear_color >> 24) & 0xFFu) / 255.0f;
     cl.r = (float)((state->clear_color >> 16) & 0xFFu) / 255.0f;
     cl.g = (float)((state->clear_color >>  8) & 0xFFu) / 255.0f;
     cl.b = (float)((state->clear_color >>  0) & 0xFFu) / 255.0f;
-    cl.clear_depth = (mask & 0x01u) != 0u;
-    cl.depth = (float)(state->clear_zstencil >> 8) / 16777215.0f;
-    if (vgxm_begin_pass(NULL, &cl) == VGXM_OK) {
-        s_hw.pass_active = true;
+    cl.clear_depth   = (mask & 0x01u) != 0u;
+    cl.depth         = (float)(state->clear_zstencil >> 8) / 16777215.0f;
+    cl.clear_stencil = (mask & 0x02u) != 0u;
+    cl.stencil       = (uint8_t)(state->clear_zstencil & 0xFFu);
+
+    /* In-pass clear avoids forcing a full SGX543 TBDR tile flush + scene split */
+    if (s_hw.pass_active) {
+        vgxm_clear(&cl);
+        s_hw.last_bound_pipe = NULL;
+    } else if (vgxm_begin_pass(NULL, &cl) == VGXM_OK) {
+        s_hw.pass_active     = true;
+        s_hw.last_bound_pipe = NULL;
     }
 }
 
@@ -633,7 +941,10 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
     if (!s_hw.pass_active) {
         VgxmClear cl;
         memset(&cl, 0, sizeof(cl));
-        if (vgxm_begin_pass(NULL, &cl) == VGXM_OK) s_hw.pass_active = true;
+        if (vgxm_begin_pass(NULL, &cl) == VGXM_OK) {
+            s_hw.pass_active     = true;
+            s_hw.last_bound_pipe = NULL;
+        }
     }
     if (!s_hw.pass_active) return;
 
@@ -714,13 +1025,9 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         return;
     }
 
-    VrsxStdVertex *vbo = (VrsxStdVertex *)vgxm_alloc_transient((size_t)vtx_count * sizeof(VrsxStdVertex), 16u);
+    const void *vbo = resolve_or_unpack_vbo(st, einfo.min_vertex, vtx_count);
     void *ibo = vgxm_alloc_transient((size_t)einfo.tri_index_count * (einfo.use_u32 ? 4u : 2u), 4u);
     if (!vbo || !ibo) {
-        return;
-    }
-
-    if (vrsx_vtx_unpack_std(st, einfo.min_vertex, vtx_count, vbo) != VRSX_OK) {
         return;
     }
 
@@ -733,14 +1040,27 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         }
     }
 
-    vgxm_bind_pipeline(pslot->pipe);
+    bool pipe_changed = (pslot->pipe != s_hw.last_bound_pipe);
+    if (pipe_changed) {
+        vgxm_bind_pipeline(pslot->pipe);
+        s_hw.last_bound_pipe = pslot->pipe;
+    }
     vgxm_bind_vertex_stream(0u, vbo);
 
+    /* Dirty VP constant range gating: skip reserving & uploading up to 7.5 KiB on unchanged draws */
     if (max_const > 0u && pslot->u_vc.param != NULL) {
         if (max_const > VRSX_MAX_VP_CONSTANTS) max_const = VRSX_MAX_VP_CONSTANTS;
-        void *ub = vgxm_reserve_vertex_uniforms();
-        if (ub) {
-            vgxm_uniform_write_fast(ub, pslot->u_vc, &st->vp_constants[0][0], max_const * 4u);
+        bool consts_dirty = (g_vrsx.vp_const_dirty_min < max_const &&
+                             g_vrsx.vp_const_dirty_max > 0u);
+        if (pipe_changed || consts_dirty) {
+            void *ub = vgxm_reserve_vertex_uniforms();
+            if (ub) {
+                vgxm_uniform_write_fast(ub, pslot->u_vc, &st->vp_constants[0][0], max_const * 4u);
+            }
+            if (g_vrsx.vp_const_dirty_max <= max_const) {
+                g_vrsx.vp_const_dirty_min = VRSX_MAX_VP_CONSTANTS;
+                g_vrsx.vp_const_dirty_max = 0u;
+            }
         }
     }
 
@@ -766,7 +1086,8 @@ void vrsx_backend_on_draw_indexed(VrsxPrimitive prim, uint32_t first, uint32_t c
 VrsxResult vrsx_backend_flip(void) {
     if (s_hw.pass_active) {
         vgxm_end_pass();
-        s_hw.pass_active = false;
+        s_hw.pass_active     = false;
+        s_hw.last_bound_pipe = NULL;
     }
     s_hw.frame_id++;
     return VRSX_OK;

@@ -3,6 +3,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 float vrsx_f16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
@@ -201,7 +204,9 @@ VrsxResult vrsx_vtx_unpack_std(const VrsxState *state,
 
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t vidx = first_vtx + i;
-        float *dsts[4] = { out_verts[i].v0, out_verts[i].v1, out_verts[i].v2, out_verts[i].v3 };
+        /* Stage into cacheable stack struct, then stream sequentially to uncached transient memory */
+        VrsxStdVertex tmp __attribute__((aligned(16)));
+        float *dsts[4] = { tmp.v0, tmp.v1, tmp.v2, tmp.v3 };
         for (int k = 0; k < 4; ++k) {
             if (bases[k]) {
                 size_t stride = (size_t)attrs[k]->stride;
@@ -222,6 +227,15 @@ VrsxResult vrsx_vtx_unpack_std(const VrsxState *state,
                 dsts[k][2] = 1.0f;
             }
         }
+#if defined(__ARM_NEON)
+        float *d = out_verts[i].v0;
+        vst1q_f32(d + 0u,  vld1q_f32(tmp.v0));
+        vst1q_f32(d + 4u,  vld1q_f32(tmp.v1));
+        vst1q_f32(d + 8u,  vld1q_f32(tmp.v2));
+        vst1q_f32(d + 12u, vld1q_f32(tmp.v3));
+#else
+        out_verts[i] = tmp;
+#endif
     }
     return VRSX_OK;
 }
