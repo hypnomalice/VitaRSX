@@ -7,6 +7,7 @@
 #include "vitarsx_tex.h"
 #include "vitarsx_shader.h"
 #include "vitarsx_vtx.h"
+#include "vitarsx_cmdlist.h"
 
 #ifdef __cplusplus
 extern "C" {

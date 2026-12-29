@@ -72,6 +72,8 @@ typedef enum {
     VRSX_NV4097_SET_TRANSFORM_PROGRAM_BASE     = 0x0B80u,
     VRSX_NV4097_SET_TRANSFORM_PROGRAM          = 0x0B88u,
     VRSX_NV4097_SET_VERTEX_DATA_ARRAY_OFFSET   = 0x1680u, /* 16 slots, +4 each */
+    VRSX_NV4097_INVALIDATE_VERTEX_CACHE_FILE   = 0x1710u,
+    VRSX_NV4097_INVALIDATE_VERTEX_FILE         = 0x1714u,
     VRSX_NV4097_SET_VERTEX_DATA_ARRAY_FORMAT   = 0x1740u, /* 16 slots, +4 each */
     VRSX_NV4097_SET_BEGIN_END                  = 0x1808u,
     VRSX_NV4097_DRAW_ARRAYS                    = 0x1814u,
@@ -84,6 +86,7 @@ typedef enum {
     VRSX_NV4097_SET_SEMAPHORE_OFFSET           = 0x1D6Cu,
     VRSX_NV4097_BACK_END_WRITE_SEMAPHORE       = 0x1D70u,
     VRSX_NV4097_SET_TEXTURE_OFFSET_BASE        = 0x1A00u, /* 16 units, stride 0x20 */
+    VRSX_NV4097_INVALIDATE_L2                  = 0x1D60u,
     VRSX_NV4097_SET_ZSTENCIL_CLEAR_VALUE       = 0x1D8Cu,
     VRSX_NV4097_SET_COLOR_CLEAR_VALUE          = 0x1D90u,
     VRSX_NV4097_CLEAR_SURFACE                  = 0x1D94u,
@@ -290,6 +293,7 @@ typedef struct {
     uint64_t tex_downsamples;
     uint64_t shader_hits;
     uint64_t shader_misses;
+    uint64_t cmdlist_executes;
 } VrsxStats;
 
 typedef struct {

@@ -102,32 +102,88 @@ static uint32_t prim_to_triangles(VrsxPrimitive prim, uint32_t count) {
     }
 }
 
+void vrsx_cmdlist_desc_defaults(VrsxCmdListDesc *desc) {
+    if (!desc) return;
+    desc->vdm_bytes       = 64u * 1024u;
+    desc->vertex_bytes    = 512u * 1024u;
+    desc->fragment_bytes  = 256u * 1024u;
+    desc->transient_bytes = 1024u * 1024u;
+}
+
 #ifdef VITARSX_HOST_ONLY
 
-VrsxResult vrsx_backend_init(void) { return VRSX_OK; }
-void vrsx_backend_shutdown(void) {}
+typedef struct {
+    VrsxPrimitive prim;
+    uint32_t      first;
+    uint32_t      count;
+    bool          indexed;
+    uint32_t      tris;
+} VrsxHostCmdDraw;
+
+struct VrsxCmdList {
+    bool             recording;
+    bool             valid;
+    uint32_t         draw_count;
+    uint32_t         draw_cap;
+    uint32_t         tri_count;
+    VrsxHostCmdDraw *draws;
+};
+
+static VrsxCmdList *s_host_active_rec = NULL;
+
+VrsxResult vrsx_backend_init(void) {
+    s_host_active_rec = NULL;
+    return VRSX_OK;
+}
+
+void vrsx_backend_shutdown(void) {
+    s_host_active_rec = NULL;
+}
+
 VrsxResult vrsx_backend_flip(void) { return VRSX_OK; }
 
 void vrsx_backend_on_clear(uint32_t mask, const VrsxState *state, void *user) {
     (void)mask; (void)state; (void)user;
 }
 
+static void host_record_or_draw(VrsxPrimitive prim, uint32_t first, uint32_t count,
+                                bool indexed, const VrsxState *state) {
+    uint32_t tris = prim_to_triangles(prim, count);
+    if (s_host_active_rec) {
+        VrsxCmdList *rec = s_host_active_rec;
+        if (rec->draw_count >= rec->draw_cap) {
+            uint32_t new_cap = rec->draw_cap ? (rec->draw_cap * 2u) : 16u;
+            VrsxHostCmdDraw *nd = (VrsxHostCmdDraw *)realloc(
+                rec->draws, (size_t)new_cap * sizeof(VrsxHostCmdDraw));
+            if (!nd) return;
+            rec->draws    = nd;
+            rec->draw_cap = new_cap;
+        }
+        VrsxHostCmdDraw *d = &rec->draws[rec->draw_count++];
+        d->prim    = prim;
+        d->first   = first;
+        d->count   = count;
+        d->indexed = indexed;
+        d->tris    = tris;
+        rec->tri_count += tris;
+        return;
+    }
+    g_vrsx.stats.triangles_submitted += tris;
+    if (g_vrsx.host_draw_cb) {
+        g_vrsx.host_draw_cb(prim, first, count, indexed, state, g_vrsx.host_draw_user);
+    }
+}
+
 void vrsx_backend_on_draw_arrays(VrsxPrimitive prim, uint32_t first, uint32_t count,
                                  const VrsxState *state, void *user) {
     (void)user;
-    g_vrsx.stats.triangles_submitted += prim_to_triangles(prim, count);
-    if (g_vrsx.host_draw_cb) {
-        g_vrsx.host_draw_cb(prim, first, count, false, state, g_vrsx.host_draw_user);
-    }
+    host_record_or_draw(prim, first, count, false, state);
 }
 
 void vrsx_backend_on_draw_indexed(VrsxPrimitive prim, uint32_t first, uint32_t count,
                                   const VrsxState *state, void *user) {
     (void)user;
-    g_vrsx.stats.triangles_submitted += prim_to_triangles(prim, count);
-    if (g_vrsx.host_draw_cb) {
-        g_vrsx.host_draw_cb(prim, first, count, true, state, g_vrsx.host_draw_user);
-    }
+    host_record_or_draw(prim, first, count, true, state);
 }
 
 void vrsx_host_set_draw_callback(VrsxHostDrawFn fn, void *user) {
@@ -135,9 +191,82 @@ void vrsx_host_set_draw_callback(VrsxHostDrawFn fn, void *user) {
     g_vrsx.host_draw_user = user;
 }
 
+VrsxCmdList *vrsx_cmdlist_create(const VrsxCmdListDesc *desc) {
+    (void)desc;
+    if (!g_vrsx.initialized) return NULL;
+    return (VrsxCmdList *)calloc(1u, sizeof(VrsxCmdList));
+}
+
+void vrsx_cmdlist_destroy(VrsxCmdList *list) {
+    if (!list) return;
+    if (s_host_active_rec == list) s_host_active_rec = NULL;
+    free(list->draws);
+    free(list);
+}
+
+VrsxResult vrsx_cmdlist_begin_record(VrsxCmdList *list) {
+    if (!g_vrsx.initialized) return VRSX_ERR_NOT_INIT;
+    if (!list || list->recording || s_host_active_rec != NULL) {
+        return VRSX_ERR_INVALID_ARG;
+    }
+    list->recording  = true;
+    list->valid      = false;
+    list->draw_count = 0u;
+    list->tri_count  = 0u;
+    s_host_active_rec = list;
+    return VRSX_OK;
+}
+
+VrsxResult vrsx_cmdlist_end_record(VrsxCmdList *list) {
+    if (!g_vrsx.initialized) return VRSX_ERR_NOT_INIT;
+    if (!list || !list->recording || s_host_active_rec != list) {
+        return VRSX_ERR_INVALID_ARG;
+    }
+    s_host_active_rec = NULL;
+    list->recording   = false;
+    list->valid       = true;
+    return VRSX_OK;
+}
+
+VrsxResult vrsx_cmdlist_execute(const VrsxCmdList *list) {
+    if (!g_vrsx.initialized) return VRSX_ERR_NOT_INIT;
+    if (!list || !list->valid || list->recording || s_host_active_rec != NULL) {
+        return VRSX_ERR_INVALID_ARG;
+    }
+    g_vrsx.stats.cmdlist_executes++;
+    g_vrsx.stats.draw_calls          += list->draw_count;
+    g_vrsx.stats.triangles_submitted += list->tri_count;
+    if (g_vrsx.host_draw_cb) {
+        for (uint32_t i = 0; i < list->draw_count; ++i) {
+            const VrsxHostCmdDraw *d = &list->draws[i];
+            g_vrsx.host_draw_cb(d->prim, d->first, d->count, d->indexed,
+                                &g_vrsx.state, g_vrsx.host_draw_user);
+        }
+    }
+    return VRSX_OK;
+}
+
+bool vrsx_cmdlist_is_valid(const VrsxCmdList *list) {
+    return list != NULL && list->valid && !list->recording;
+}
+
+uint32_t vrsx_cmdlist_draw_count(const VrsxCmdList *list) {
+    return list ? list->draw_count : 0u;
+}
+
 #else /* PlayStation Vita Hardware Backend (VitaGXM) */
 
 #include <vitagxm/vitagxm.h>
+
+struct VrsxCmdList {
+    VgxmDeferredCtx *dctx;
+    VgxmCmdList      gxm_list;
+    bool             recording;
+    bool             valid;
+    uint32_t         draw_count;
+    uint32_t         tri_count;
+    VgxmPipeline    *rec_last_pipe;
+};
 
 #define VRSX_PIPE_CACHE_CAP 64u
 
@@ -203,6 +332,7 @@ static struct {
 
     uint64_t          frame_id;
     bool              pass_active;
+    VrsxCmdList      *active_record;
 
     /* Fast last-bound pipeline & VP constant uniform shadow cache */
     VrsxPipeSlot     *last_pslot;
@@ -808,7 +938,8 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
     return slot;
 }
 
-static const void *resolve_or_unpack_vbo(const VrsxState *st, uint32_t min_vtx, uint32_t vtx_count) {
+static const void *resolve_or_unpack_vbo(const VrsxState *st, uint32_t min_vtx,
+                                         uint32_t vtx_count, VgxmDeferredCtx *dctx) {
     /* Build static VBO cache key from the 4 active RSX semantic attributes */
     uint32_t s_pos = 0u;
     uint32_t s_nrm = (st->attribs[2].size > 0u) ? 2u : 1u;
@@ -905,8 +1036,10 @@ static const void *resolve_or_unpack_vbo(const VrsxState *st, uint32_t min_vtx, 
         }
     }
 
-    /* Fallback: unpack directly into transient ring */
-    VrsxStdVertex *tv = (VrsxStdVertex *)vgxm_alloc_transient((size_t)vtx_count * sizeof(VrsxStdVertex), 16u);
+    /* Fallback: unpack directly into transient ring (deferred ctx ring if recording) */
+    size_t vbytes = (size_t)vtx_count * sizeof(VrsxStdVertex);
+    VrsxStdVertex *tv = (VrsxStdVertex *)(dctx ? vgxm_dctx_alloc_transient(dctx, vbytes, 16u)
+                                               : vgxm_alloc_transient(vbytes, 16u));
     if (!tv) return NULL;
     if (vrsx_vtx_unpack_std(st, min_vtx, vtx_count, tv) != VRSX_OK) return NULL;
     return tv;
@@ -914,6 +1047,7 @@ static const void *resolve_or_unpack_vbo(const VrsxState *st, uint32_t min_vtx, 
 
 void vrsx_backend_on_clear(uint32_t mask, const VrsxState *state, void *user) {
     (void)user;
+    if (s_hw.active_record != NULL) return; /* Deferred command lists cannot clear/split passes */
     VgxmClear cl;
     memset(&cl, 0, sizeof(cl));
     cl.clear_color   = (mask & 0xF0u) != 0u;
@@ -938,19 +1072,31 @@ void vrsx_backend_on_clear(uint32_t mask, const VrsxState *state, void *user) {
 
 static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t count,
                                bool indexed, const VrsxState *st) {
-    if (!s_hw.pass_active) {
-        VgxmClear cl;
-        memset(&cl, 0, sizeof(cl));
-        if (vgxm_begin_pass(NULL, &cl) == VGXM_OK) {
-            s_hw.pass_active     = true;
-            s_hw.last_bound_pipe = NULL;
-        }
-    }
-    if (!s_hw.pass_active) return;
+    VrsxCmdList *rec = s_hw.active_record;
+    VgxmDeferredCtx *dctx = rec ? rec->dctx : NULL;
 
-    vgxm_set_depth_state(st->depth_test_enable, st->depth_write_enable,
-                         map_depth_func(st->depth_func));
-    vgxm_set_cull(map_cull_mode(st));
+    if (!dctx) {
+        if (!s_hw.pass_active) {
+            VgxmClear cl;
+            memset(&cl, 0, sizeof(cl));
+            if (vgxm_begin_pass(NULL, &cl) == VGXM_OK) {
+                s_hw.pass_active     = true;
+                s_hw.last_bound_pipe = NULL;
+            }
+        }
+        if (!s_hw.pass_active) return;
+    }
+
+    VgxmDepthFunc dfunc = map_depth_func(st->depth_func);
+    VgxmCullMode  cmode = map_cull_mode(st);
+    if (dctx) {
+        vgxm_dctx_set_depth_state(dctx, st->depth_test_enable, st->depth_write_enable, dfunc);
+        vgxm_dctx_set_cull(dctx, cmode);
+    } else {
+        vgxm_set_depth_state(st->depth_test_enable, st->depth_write_enable, dfunc);
+        vgxm_set_cull(cmode);
+    }
+
     uint32_t rw = 960u, rh = 544u;
     vgxm_get_render_resolution(&rw, &rh);
     uint32_t surf_w = st->surface.clip_w ? st->surface.clip_w : rw;
@@ -963,9 +1109,11 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
     float vw = st->vp_w ? ((float)st->vp_w * sx) : (float)rw;
     float vh = st->vp_h ? ((float)st->vp_h * sy) : (float)rh;
     if (g_vrsx.desc.flip_vertical) {
-        vgxm_set_viewport(vx, vy + vh, vw, -vh, st->clip_min, st->clip_max);
+        if (dctx) vgxm_dctx_set_viewport(dctx, vx, vy + vh, vw, -vh, st->clip_min, st->clip_max);
+        else      vgxm_set_viewport(vx, vy + vh, vw, -vh, st->clip_min, st->clip_max);
     } else {
-        vgxm_set_viewport(vx, vy, vw, vh, st->clip_min, st->clip_max);
+        if (dctx) vgxm_dctx_set_viewport(dctx, vx, vy, vw, vh, st->clip_min, st->clip_max);
+        else      vgxm_set_viewport(vx, vy, vw, vh, st->clip_min, st->clip_max);
     }
 
     if (st->sc_w > 0u && st->sc_h > 0u) {
@@ -974,23 +1122,29 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         uint32_t scw = (uint32_t)((float)st->sc_w * sx + 0.5f);
         uint32_t sch = (uint32_t)((float)st->sc_h * sy + 0.5f);
         if (scx >= rw || scy >= rh || scw == 0u || sch == 0u) {
-            vgxm_set_scissor(0u, 0u, 0u, 0u);
+            if (dctx) vgxm_dctx_set_scissor(dctx, 0u, 0u, 0u, 0u);
+            else      vgxm_set_scissor(0u, 0u, 0u, 0u);
         } else {
             if (scw > rw - scx) scw = rw - scx;
             if (sch > rh - scy) sch = rh - scy;
             if (g_vrsx.desc.flip_vertical) {
                 scy = (rh > scy + sch) ? (rh - scy - sch) : 0u;
             }
-            vgxm_set_scissor(scx, scy, scw, sch);
+            if (dctx) vgxm_dctx_set_scissor(dctx, scx, scy, scw, sch);
+            else      vgxm_set_scissor(scx, scy, scw, sch);
         }
     } else {
-        vgxm_set_scissor(0u, 0u, rw, rh);
+        if (dctx) vgxm_dctx_set_scissor(dctx, 0u, 0u, rw, rh);
+        else      vgxm_set_scissor(0u, 0u, rw, rh);
     }
 
     for (uint32_t u = 0; u < VRSX_MAX_FRAG_TEXTURES; ++u) {
         if (st->textures[u].enabled) {
             VgxmTexture *t = resolve_rsx_texture(&st->textures[u]);
-            if (t) vgxm_bind_texture(u, t);
+            if (t) {
+                if (dctx) vgxm_dctx_bind_texture(dctx, u, t);
+                else      vgxm_bind_texture(u, t);
+            }
         }
     }
 
@@ -1025,8 +1179,10 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         return;
     }
 
-    const void *vbo = resolve_or_unpack_vbo(st, einfo.min_vertex, vtx_count);
-    void *ibo = vgxm_alloc_transient((size_t)einfo.tri_index_count * (einfo.use_u32 ? 4u : 2u), 4u);
+    const void *vbo = resolve_or_unpack_vbo(st, einfo.min_vertex, vtx_count, dctx);
+    size_t ibo_bytes = (size_t)einfo.tri_index_count * (einfo.use_u32 ? 4u : 2u);
+    void *ibo = dctx ? vgxm_dctx_alloc_transient(dctx, ibo_bytes, 4u)
+                     : vgxm_alloc_transient(ibo_bytes, 4u);
     if (!vbo || !ibo) {
         return;
     }
@@ -1040,12 +1196,15 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         }
     }
 
-    bool pipe_changed = (pslot->pipe != s_hw.last_bound_pipe);
+    VgxmPipeline **last_pipe_slot = rec ? &rec->rec_last_pipe : &s_hw.last_bound_pipe;
+    bool pipe_changed = (pslot->pipe != *last_pipe_slot);
     if (pipe_changed) {
-        vgxm_bind_pipeline(pslot->pipe);
-        s_hw.last_bound_pipe = pslot->pipe;
+        if (dctx) vgxm_dctx_bind_pipeline(dctx, pslot->pipe);
+        else      vgxm_bind_pipeline(pslot->pipe);
+        *last_pipe_slot = pslot->pipe;
     }
-    vgxm_bind_vertex_stream(0u, vbo);
+    if (dctx) vgxm_dctx_bind_vertex_stream(dctx, 0u, vbo);
+    else      vgxm_bind_vertex_stream(0u, vbo);
 
     /* Dirty VP constant range gating: skip reserving & uploading up to 7.5 KiB on unchanged draws */
     if (max_const > 0u && pslot->u_vc.param != NULL) {
@@ -1053,7 +1212,8 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         bool consts_dirty = (g_vrsx.vp_const_dirty_min < max_const &&
                              g_vrsx.vp_const_dirty_max > 0u);
         if (pipe_changed || consts_dirty) {
-            void *ub = vgxm_reserve_vertex_uniforms();
+            void *ub = dctx ? vgxm_dctx_reserve_vertex_uniforms(dctx)
+                            : vgxm_reserve_vertex_uniforms();
             if (ub) {
                 vgxm_uniform_write_fast(ub, pslot->u_vc, &st->vp_constants[0][0], max_const * 4u);
             }
@@ -1064,22 +1224,31 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         }
     }
 
-    vgxm_draw_indexed(VGXM_PRIM_TRIANGLES,
-                      einfo.use_u32 ? VGXM_INDEX_U32 : VGXM_INDEX_U16,
-                      ibo, einfo.tri_index_count);
+    VgxmIndexType itype = einfo.use_u32 ? VGXM_INDEX_U32 : VGXM_INDEX_U16;
+    if (dctx) {
+        vgxm_dctx_draw_indexed(dctx, VGXM_PRIM_TRIANGLES, itype, ibo, einfo.tri_index_count);
+        rec->draw_count++;
+        rec->tri_count += einfo.tri_index_count / 3u;
+    } else {
+        vgxm_draw_indexed(VGXM_PRIM_TRIANGLES, itype, ibo, einfo.tri_index_count);
+    }
 }
 
 void vrsx_backend_on_draw_arrays(VrsxPrimitive prim, uint32_t first, uint32_t count,
                                  const VrsxState *state, void *user) {
     (void)user;
-    g_vrsx.stats.triangles_submitted += prim_to_triangles(prim, count);
+    if (!s_hw.active_record) {
+        g_vrsx.stats.triangles_submitted += prim_to_triangles(prim, count);
+    }
     submit_draw_common(prim, first, count, false, state);
 }
 
 void vrsx_backend_on_draw_indexed(VrsxPrimitive prim, uint32_t first, uint32_t count,
                                   const VrsxState *state, void *user) {
     (void)user;
-    g_vrsx.stats.triangles_submitted += prim_to_triangles(prim, count);
+    if (!s_hw.active_record) {
+        g_vrsx.stats.triangles_submitted += prim_to_triangles(prim, count);
+    }
     submit_draw_common(prim, first, count, true, state);
 }
 
@@ -1091,6 +1260,113 @@ VrsxResult vrsx_backend_flip(void) {
     }
     s_hw.frame_id++;
     return VRSX_OK;
+}
+
+VrsxCmdList *vrsx_cmdlist_create(const VrsxCmdListDesc *desc) {
+    if (!g_vrsx.initialized) return NULL;
+    VrsxCmdList *list = (VrsxCmdList *)calloc(1u, sizeof(VrsxCmdList));
+    if (!list) return NULL;
+    VgxmDeferredDesc dd;
+    vgxm_deferred_desc_defaults(&dd);
+    if (desc) {
+        if (desc->vdm_bytes)       dd.vdm_bytes       = desc->vdm_bytes;
+        if (desc->vertex_bytes)    dd.vertex_bytes    = desc->vertex_bytes;
+        if (desc->fragment_bytes)  dd.fragment_bytes  = desc->fragment_bytes;
+        if (desc->transient_bytes) dd.transient_bytes = desc->transient_bytes;
+    }
+    list->dctx = vgxm_deferred_create(&dd);
+    if (!list->dctx) {
+        free(list);
+        return NULL;
+    }
+    return list;
+}
+
+void vrsx_cmdlist_destroy(VrsxCmdList *list) {
+    if (!list) return;
+    if (s_hw.active_record == list) {
+        s_hw.active_record = NULL;
+        list->recording    = false;
+    }
+    if (list->dctx) {
+        vgxm_deferred_destroy(list->dctx);
+    }
+    free(list);
+}
+
+VrsxResult vrsx_cmdlist_begin_record(VrsxCmdList *list) {
+    if (!g_vrsx.initialized) return VRSX_ERR_NOT_INIT;
+    if (!list || !list->dctx || list->recording || s_hw.active_record != NULL) {
+        return VRSX_ERR_INVALID_ARG;
+    }
+    if (vgxm_cmdlist_begin(list->dctx) != VGXM_OK) {
+        return VRSX_ERR_GXM;
+    }
+    vgxm_cmdlist_reset(&list->gxm_list);
+    list->recording     = true;
+    list->valid         = false;
+    list->draw_count    = 0u;
+    list->tri_count     = 0u;
+    list->rec_last_pipe = NULL;
+    s_hw.active_record  = list;
+    g_vrsx.vp_const_dirty_min = 0u;
+    g_vrsx.vp_const_dirty_max = VRSX_MAX_VP_CONSTANTS;
+    return VRSX_OK;
+}
+
+VrsxResult vrsx_cmdlist_end_record(VrsxCmdList *list) {
+    if (!g_vrsx.initialized) return VRSX_ERR_NOT_INIT;
+    if (!list || !list->dctx || !list->recording || s_hw.active_record != list) {
+        return VRSX_ERR_INVALID_ARG;
+    }
+    s_hw.active_record = NULL;
+    list->recording    = false;
+    g_vrsx.vp_const_dirty_min = 0u;
+    g_vrsx.vp_const_dirty_max = VRSX_MAX_VP_CONSTANTS;
+    if (vgxm_cmdlist_end(list->dctx, &list->gxm_list) != VGXM_OK) {
+        list->valid = false;
+        return VRSX_ERR_GXM;
+    }
+    list->valid = vgxm_cmdlist_is_valid(&list->gxm_list);
+    return list->valid ? VRSX_OK : VRSX_ERR_GXM;
+}
+
+VrsxResult vrsx_cmdlist_execute(const VrsxCmdList *list) {
+    if (!g_vrsx.initialized) return VRSX_ERR_NOT_INIT;
+    if (!list || !list->valid || list->recording || s_hw.active_record != NULL) {
+        return VRSX_ERR_INVALID_ARG;
+    }
+    if (!s_hw.pass_active) {
+        VgxmClear cl;
+        memset(&cl, 0, sizeof(cl));
+        if (vgxm_begin_pass(NULL, &cl) != VGXM_OK) {
+            return VRSX_ERR_GXM;
+        }
+        s_hw.pass_active     = true;
+        s_hw.last_bound_pipe = NULL;
+    }
+    VgxmResult rc = vgxm_cmdlist_execute(&list->gxm_list);
+    /* Synchronize VitaGXM and VitaRSX state shadow caches after hardware replay */
+    vgxm_flush_state_cache();
+    s_hw.last_bound_pipe      = NULL;
+    g_vrsx.vp_const_dirty_min = 0u;
+    g_vrsx.vp_const_dirty_max = VRSX_MAX_VP_CONSTANTS;
+    if (rc != VGXM_OK) {
+        return VRSX_ERR_GXM;
+    }
+    g_vrsx.stats.cmdlist_executes++;
+    g_vrsx.stats.draw_calls          += list->draw_count;
+    g_vrsx.stats.triangles_submitted += list->tri_count;
+    return VRSX_OK;
+}
+
+bool vrsx_cmdlist_is_valid(const VrsxCmdList *list) {
+    return list != NULL && list->valid && !list->recording &&
+           vgxm_cmdlist_is_valid(&list->gxm_list);
+}
+
+uint32_t vrsx_cmdlist_draw_count(const VrsxCmdList *list) {
+    return list ? list->draw_count : 0u;
 }
 
 #endif /* VITARSX_HOST_ONLY */

@@ -22,6 +22,7 @@ set(VITARSX_SOURCES
     src/vrsx_shader.c
     src/vrsx_vtx.c
     src/vrsx_render.c
+    src/vrsx_ps3_bridge.c
 )
 
 add_library(VitaRSX STATIC ${VITARSX_SOURCES})
@@ -50,7 +51,7 @@ else()
         find_package(VitaGXM REQUIRED)
     endif()
     target_compile_options(VitaRSX PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
+        -Wall -Wextra -Werror -Wno-unused-parameter
         -ffunction-sections -fdata-sections
         -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard
         -fomit-frame-pointer -fno-math-errno -fno-trapping-math
@@ -104,13 +105,46 @@ install(PROGRAMS tools/vrsx_decompile.py
 
 if(VITARSX_HOST_ONLY AND VITARSX_BUILD_TESTS)
     enable_testing()
-    foreach(t test_vrsx_fifo test_vrsx_tex test_vrsx_shader test_vrsx_vtx test_vrsx_render)
+    foreach(t test_vrsx_fifo test_vrsx_tex test_vrsx_shader test_vrsx_vtx test_vrsx_render test_vrsx_cmdlist)
         add_executable(${t} tests/${t}.c)
         target_link_libraries(${t} PRIVATE VitaRSX)
         target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_compile_options(${t} PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
+
+    # PS3 3-way bridge test: link real VitaPPC + VitaCell on host when sibling/installed repos exist
+    set(_vrsx_has_3way OFF)
+    if(NOT TARGET VitaPPC::VitaPPC)
+        find_package(VitaPPC QUIET)
+        if(NOT TARGET VitaPPC::VitaPPC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../VitaPPC/CMakeLists.txt")
+            set(VITAPPC_HOST_ONLY ON CACHE BOOL "" FORCE)
+            set(VITAPPC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            set(VITAPPC_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../VitaPPC" "${CMAKE_CURRENT_BINARY_DIR}/_deps/vitappc" EXCLUDE_FROM_ALL)
+        endif()
+    endif()
+    if(NOT TARGET VitaCell::VitaCell)
+        find_package(VitaCell QUIET)
+        if(NOT TARGET VitaCell::VitaCell AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../VitaCell/CMakeLists.txt")
+            set(VITACELL_HOST_ONLY ON CACHE BOOL "" FORCE)
+            set(VITACELL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../VitaCell" "${CMAKE_CURRENT_BINARY_DIR}/_deps/vitacell" EXCLUDE_FROM_ALL)
+        endif()
+    endif()
+    if(TARGET VitaPPC::VitaPPC AND TARGET VitaCell::VitaCell)
+        set(_vrsx_has_3way ON)
+    endif()
+
+    add_executable(test_vrsx_ps3_bridge tests/test_vrsx_ps3_bridge.c)
+    target_link_libraries(test_vrsx_ps3_bridge PRIVATE VitaRSX)
+    if(_vrsx_has_3way)
+        target_link_libraries(test_vrsx_ps3_bridge PRIVATE VitaPPC::VitaPPC VitaCell::VitaCell)
+        target_compile_definitions(test_vrsx_ps3_bridge PRIVATE VRSX_TEST_HAS_VITAPPC_VITACELL=1)
+    endif()
+    target_include_directories(test_vrsx_ps3_bridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(test_vrsx_ps3_bridge PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+    add_test(NAME test_vrsx_ps3_bridge COMMAND test_vrsx_ps3_bridge)
 endif()
 
 if(NOT VITARSX_HOST_ONLY AND VITARSX_BUILD_EXAMPLES AND VITA)
@@ -126,11 +160,27 @@ if(NOT VITARSX_HOST_ONLY AND VITARSX_BUILD_EXAMPLES AND VITA)
         SceCtrl_stub
     )
     set_target_properties(vitarsx_ps3_demo PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-    target_compile_options(vitarsx_ps3_demo PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(vitarsx_ps3_demo PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
 
     vita_create_self(vitarsx_ps3_demo.self vitarsx_ps3_demo)
     vita_create_vpk(vitarsx_ps3_demo.vpk "VRSX00001" vitarsx_ps3_demo.self
         VERSION "01.00"
         NAME "VitaRSX PS3 Demo"
+    )
+
+    add_executable(vitarsx_ps3_vertical_slice examples/02_ps3_vertical_slice/main.c)
+    target_link_libraries(vitarsx_ps3_vertical_slice PRIVATE
+        VitaRSX::VitaRSX
+        VitaCell::VitaCell
+        VitaPPC::VitaPPC
+        SceCtrl_stub
+    )
+    set_target_properties(vitarsx_ps3_vertical_slice PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_options(vitarsx_ps3_vertical_slice PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+
+    vita_create_self(vitarsx_ps3_vertical_slice.self vitarsx_ps3_vertical_slice)
+    vita_create_vpk(vitarsx_ps3_vertical_slice.vpk "VPS300001" vitarsx_ps3_vertical_slice.self
+        VERSION "01.00"
+        NAME "VitaPS3 Vertical Slice"
     )
 endif()
