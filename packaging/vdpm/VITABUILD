@@ -1,0 +1,21 @@
+pkgname=vitarsx
+pkgver=1.0.0
+pkgrel=1
+url="https://github.com/hypnomalice/VitaRSX"
+source=("https://github.com/hypnomalice/VitaRSX/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+depends=('vitagxm')
+
+build() {
+  cd "VitaRSX-${pkgver}"
+  cmake -S . -B build \
+    -DCMAKE_TOOLCHAIN_FILE="${VITASDK}/share/vita.toolchain.cmake" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="${VITASDK}/arm-vita-eabi"
+  cmake --build build -j"$(nproc)"
+}
+
+package() {
+  cd "VitaRSX-${pkgver}"
+  DESTDIR="${pkgdir}" cmake --install build
+}

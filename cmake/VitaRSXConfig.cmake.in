@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+
+if(NOT @VITARSX_HOST_ONLY@)
+    include(CMakeFindDependencyMacro)
+    find_dependency(VitaGXM)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/VitaRSXTargets.cmake")
+check_required_components(VitaRSX)

@@ -1,0 +1,15 @@
+build/
+build-*/
+.cache/
+*.o
+*.a
+*.elf
+*.velf
+*.self
+*.vpk
+*.sfo
+*.gxp
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
