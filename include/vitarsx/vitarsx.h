@@ -6,6 +6,7 @@
 #include "vitarsx_fifo.h"
 #include "vitarsx_tex.h"
 #include "vitarsx_shader.h"
+#include "vitarsx_vtx.h"
 
 #ifdef __cplusplus
 extern "C" {

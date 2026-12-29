@@ -19,6 +19,7 @@ set(VITARSX_SOURCES
     src/vrsx_fifo.c
     src/vrsx_tex.c
     src/vrsx_shader.c
+    src/vrsx_vtx.c
     src/vrsx_render.c
 )
 
@@ -101,7 +102,7 @@ install(PROGRAMS tools/vrsx_decompile.py
 
 if(VITARSX_HOST_ONLY AND VITARSX_BUILD_TESTS)
     enable_testing()
-    foreach(t test_vrsx_fifo test_vrsx_tex test_vrsx_shader test_vrsx_render)
+    foreach(t test_vrsx_fifo test_vrsx_tex test_vrsx_shader test_vrsx_vtx test_vrsx_render)
         add_executable(${t} tests/${t}.c)
         target_link_libraries(${t} PRIVATE VitaRSX)
         target_compile_options(${t} PRIVATE -Wall -Wextra -Wno-unused-parameter)
