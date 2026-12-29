@@ -430,6 +430,11 @@ VrsxResult vrsx_idx_expand_triangles(const VrsxState *state,
     out_info->max_vertex      = max_v;
     out_info->use_u32         = (span > 65535u);
 
+    if (out_info->use_u32 && !out_u32) {
+        free(tmp);
+        return VRSX_ERR_INVALID_ARG;
+    }
+
     if (out_u16 && !out_info->use_u32) {
         for (uint32_t i = 0; i < n; ++i) {
             out_u16[i] = (uint16_t)(tmp[i] - min_v);

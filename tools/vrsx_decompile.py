@@ -38,10 +38,14 @@ def inspect_vp(data: bytes) -> None:
         v_src = (w[1] >> 8) & 0x0F
         o_reg = (w[3] >> 2) & 0x1F
         is_end = bool(w[3] & 1)
+        s0_type = ((w[2] >> 23) & 0x3)
+        s1_type = ((w[2] >> 6) & 0x3)
+        s2_type = ((w[3] >> 21) & 0x3)
         used_insns += 1
         if vec_op or sca_op:
-            in_mask |= 1 << v_src
-            if c_src < 468 and c_src + 1 > max_const:
+            if 2 in (s0_type, s1_type, s2_type):
+                in_mask |= 1 << v_src
+            if 3 in (s0_type, s1_type, s2_type) and c_src < 468 and c_src + 1 > max_const:
                 max_const = c_src + 1
             if o_reg != 0x1F:
                 out_mask |= 1 << o_reg
@@ -58,15 +62,24 @@ def inspect_fp(data: bytes) -> None:
     used_insns = 0
     tex_mask = 0
     uses_kil = False
-    for i in range(insns):
-        raw = struct.unpack_from(">4I", data, i * 16)
+    slot = 0
+    while slot < insns:
+        raw = struct.unpack_from(">4I", data, slot * 16)
         w = tuple(((x << 16) | (x >> 16)) & 0xFFFFFFFF for x in raw)
         for x in w:
             h = fnv1a_u32(h, x)
         is_end = bool(w[0] & 1)
         tex_u = (w[0] >> 13) & 0x0F
         op = (w[0] >> 24) & 0x3F
+        has_const = ((w[1] & 3) == 2) or ((w[2] & 3) == 2) or ((w[3] & 3) == 2)
         used_insns += 1
+        slot += 1
+        if has_const and slot < insns:
+            craw = struct.unpack_from(">4I", data, slot * 16)
+            cw = tuple(((x << 16) | (x >> 16)) & 0xFFFFFFFF for x in craw)
+            for x in cw:
+                h = fnv1a_u32(h, x)
+            slot += 1
         if op in (0x17, 0x18, 0x19, 0x28):
             tex_mask |= 1 << tex_u
         if op == 0x12:

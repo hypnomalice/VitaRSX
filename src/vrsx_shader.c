@@ -108,19 +108,27 @@ static void decode_vp_src_bits(uint32_t raw17, bool abs_val, VrsxShaderSrc *s) {
 void vrsx_vp_decode_insn(const uint32_t w[4], VrsxVpInsnInfo *out) {
     if (!w || !out) return;
     memset(out, 0, sizeof(*out));
+    /* Standard NV40/NV47 (RSX) 128-bit VP VLIW bitfields (zero overlap across w[0]..w[3]):
+     * w[0]: [3:2] cond_swz_w, [5:4] cond_swz_z, [7:6] cond_swz_y, [9:8] cond_swz_x,
+     *       [12:10] cond_func, [13] cond_enable, [14] cond_update0, [20:15] dst_reg,
+     *       [21..23] src0..2_abs, [24] cond_update1
+     * w[1]: [31:27] sca_op, [26:22] vec_op, [21:12] const_src, [11:8] input_src, [7:0] src0[16:9]
+     * w[2]: [31:23] src0[8:0], [22:6] src1[16:0], [5:0] src2[16:11]
+     * w[3]: [31:21] src2[10:0], [20:17] sca_wmask, [16:13] vec_wmask, [12:7] sca_dst_reg,
+     *       [6:2] out_reg (0x1F=none), [1] const_rel (index_const), [0] is_end */
     out->sca_op      = (uint8_t)((w[1] >> 27) & 0x1Fu);
     out->vec_op      = (uint8_t)((w[1] >> 22) & 0x1Fu);
     out->const_src   = (uint16_t)((w[1] >> 12) & 0x3FFu);
     out->input_src   = (uint8_t)((w[1] >> 8) & 0x0Fu);
-    out->dst_reg     = (uint8_t)((w[0] >> 2) & 0x3Fu);
+    out->dst_reg     = (uint8_t)((w[0] >> 15) & 0x3Fu);
     out->sca_dst_reg = (uint8_t)((w[3] >> 7) & 0x3Fu);
     out->out_reg     = (uint8_t)((w[3] >> 2) & 0x1Fu);
     out->has_output  = ((w[3] >> 2) & 0x1Fu) != 0x1Fu;
     out->vec_wmask   = (uint8_t)((w[3] >> 13) & 0x0Fu);
-    out->sca_wmask   = (uint8_t)((w[3] >> 9) & 0x0Fu);
-    out->const_rel   = ((w[3] >> 19) & 1u) != 0u;
+    out->sca_wmask   = (uint8_t)((w[3] >> 17) & 0x0Fu);
+    out->const_rel   = ((w[3] >> 1) & 1u) != 0u;
     out->cond_enable = ((w[0] >> 13) & 1u) != 0u;
-    out->cond_update = ((w[0] >> 24) & 1u) != 0u;
+    out->cond_update = (((w[0] >> 24) & 1u) != 0u) || (((w[0] >> 14) & 1u) != 0u);
     out->cond_func   = (uint8_t)((w[0] >> 10) & 0x07u);
     out->cond_swz[0] = (uint8_t)((w[0] >> 8) & 0x03u);
     out->cond_swz[1] = (uint8_t)((w[0] >> 6) & 0x03u);
@@ -194,8 +202,17 @@ VrsxResult vrsx_vp_analyze(const uint32_t (*insns)[4], uint32_t max_insns, VrsxS
         for (int k = 0; k < 4; ++k) h = fnv1a_u32(h, insns[i][k]);
         out->insn_count++;
         if (inf.vec_op != VP_VEC_NOP || inf.sca_op != VP_SCA_NOP) {
-            out->input_mask |= (1u << (inf.input_src & 15u));
-            if (inf.const_src < VRSX_MAX_VP_CONSTANTS && inf.const_src + 1u > out->max_const) {
+            bool reads_input = (inf.src[0].reg_type == VP_SRC_INPUT) ||
+                               (inf.src[1].reg_type == VP_SRC_INPUT) ||
+                               (inf.src[2].reg_type == VP_SRC_INPUT);
+            bool reads_const = (inf.src[0].reg_type == VP_SRC_CONST) ||
+                               (inf.src[1].reg_type == VP_SRC_CONST) ||
+                               (inf.src[2].reg_type == VP_SRC_CONST);
+            if (reads_input) {
+                out->input_mask |= (1u << (inf.input_src & 15u));
+            }
+            if (reads_const && inf.const_src < VRSX_MAX_VP_CONSTANTS &&
+                inf.const_src + 1u > out->max_const) {
                 out->max_const = inf.const_src + 1u;
             }
             if (inf.has_output && inf.out_reg < 32u) {
@@ -411,7 +428,37 @@ int vrsx_vp_decompile_cg(const uint32_t (*insns)[4], uint32_t max_insns,
     sb_appendf(&sb, "    float4 o[16];\n");
     sb_appendf(&sb, "    float4 cc0 = float4(0.0f, 0.0f, 0.0f, 0.0f);\n");
     sb_appendf(&sb, "    int a0 = 0;\n");
+
+    /* Zero-initialize all touched temp and non-default output registers before partial-mask writes */
+    uint32_t vp_r_mask = 0u;
+    uint32_t vp_o_mask = 0u;
+    for (uint32_t i = 0; i < info.insn_count; ++i) {
+        VrsxVpInsnInfo inf;
+        vrsx_vp_decode_insn(insns[i], &inf);
+        if (inf.vec_op != VP_VEC_NOP) {
+            if (inf.dst_reg < 32u) vp_r_mask |= (1u << inf.dst_reg);
+            if (inf.has_output && inf.out_reg < 16u) vp_o_mask |= (1u << inf.out_reg);
+        }
+        if (inf.sca_op != VP_SCA_NOP && inf.sca_dst_reg < 32u) {
+            vp_r_mask |= (1u << inf.sca_dst_reg);
+        }
+        for (uint32_t k = 0; k < 3u; ++k) {
+            if (inf.src[k].reg_type == VP_SRC_TEMP) {
+                vp_r_mask |= (1u << (inf.src[k].reg_idx & 31u));
+            }
+        }
+    }
+    for (uint32_t k = 0; k < 32u; ++k) {
+        if (vp_r_mask & (1u << k)) {
+            sb_appendf(&sb, "    r[%u] = float4(0.0f, 0.0f, 0.0f, 0.0f);\n", k);
+        }
+    }
     sb_appendf(&sb, "    o[0] = vin.v0; o[1] = vin.v2; o[7] = vin.v3;\n");
+    for (uint32_t k = 0; k < 16u; ++k) {
+        if (k != 0u && k != 1u && k != 7u && (vp_o_mask & (1u << k))) {
+            sb_appendf(&sb, "    o[%u] = float4(0.0f, 0.0f, 0.0f, 0.0f);\n", k);
+        }
+    }
 
     for (uint32_t i = 0; i < info.insn_count; ++i) {
         VrsxVpInsnInfo inf;
@@ -437,7 +484,7 @@ int vrsx_vp_decompile_cg(const uint32_t (*insns)[4], uint32_t max_insns,
             case VP_VEC_DST: snprintf(expr, sizeof(expr), "float4(1.0f, (%s).y * (%s).y, (%s).z, (%s).w)", s0, s1, s0, s1); break;
             case VP_VEC_MIN: snprintf(expr, sizeof(expr), "min(%s, %s)", s0, s1); break;
             case VP_VEC_MAX: snprintf(expr, sizeof(expr), "max(%s, %s)", s0, s1); break;
-            case VP_VEC_SLT: snprintf(expr, sizeof(expr), "step(%s, %s - 1e-6f)", s1, s0); break;
+            case VP_VEC_SLT: snprintf(expr, sizeof(expr), "float4((%s) < (%s))", s0, s1); break;
             case VP_VEC_SGE: snprintf(expr, sizeof(expr), "step(%s, %s)", s1, s0); break;
             case VP_VEC_SEQ: snprintf(expr, sizeof(expr), "float4(%s == %s)", s0, s1); break;
             case VP_VEC_SNE: snprintf(expr, sizeof(expr), "float4(%s != %s)", s0, s1); break;
@@ -519,6 +566,30 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
     sb_appendf(&sb, "    r[0] = v_col0; r[1] = v_tex0;\n");
 
     uint32_t limit = (max_insns > 1024u) ? 1024u : max_insns;
+    /* Pre-scan touched FP temp registers so partial-mask writes never leave uninitialized lanes */
+    uint32_t fp_r_mask = 0u;
+    {
+        uint32_t s = 0u;
+        while (s < limit) {
+            uint32_t w[4];
+            for (int k = 0; k < 4; ++k) w[k] = fp_read_word(raw_be_words, (size_t)s * 4u + (size_t)k);
+            VrsxFpInsnInfo inf;
+            vrsx_fp_decode_insn(w, &inf);
+            s++;
+            if (inf.has_const && s < limit) s++;
+            if (inf.opcode != FP_OP_NOP) fp_r_mask |= (1u << (inf.dst_reg & 31u));
+            for (uint32_t k = 0; k < 3u; ++k) {
+                if (inf.src[k].reg_type == FP_REG_TEMP) fp_r_mask |= (1u << (inf.src[k].reg_idx & 31u));
+            }
+            if (inf.is_end) break;
+        }
+    }
+    for (uint32_t k = 2u; k < 32u; ++k) {
+        if (fp_r_mask & (1u << k)) {
+            sb_appendf(&sb, "    r[%u] = float4(0.0f, 0.0f, 0.0f, 0.0f);\n", k);
+        }
+    }
+
     uint32_t slot = 0u;
     while (slot < limit) {
         uint32_t w[4];
@@ -574,7 +645,7 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
                        dst, wm, sat_l, s0, s1, s0, s1, wm, sat_r);
             break;
         case FP_OP_SLT:
-            sb_appendf(&sb, "    r[%u].%s = %sstep(%s, (%s) - 1e-6f).%s%s;\n", dst, wm, sat_l, s1, s0, wm, sat_r);
+            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) < (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
             break;
         case FP_OP_SGE:
             sb_appendf(&sb, "    r[%u].%s = %sstep(%s, %s).%s%s;\n", dst, wm, sat_l, s1, s0, wm, sat_r);

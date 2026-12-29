@@ -204,13 +204,75 @@ static void fifo_push_n(FifoBuf *f, uint32_t method, const uint32_t *vals, uint3
     }
 }
 
+/* Runtime Cg -> GXP shader cache (populated on first draw via VitaGXM libshacccg) */
+#define DEMO_SHADER_CACHE_CAP 32u
+
+typedef struct {
+    bool        used;
+    bool        is_vert;
+    uint64_t    hash;
+    VgxmShader *shader;
+} DemoShaderEntry;
+
+static DemoShaderEntry s_demo_shaders[DEMO_SHADER_CACHE_CAP];
+
+static VgxmShader *demo_shader_lookup(bool is_vert, uint64_t hash, void *user) {
+    (void)user;
+    for (uint32_t i = 0; i < DEMO_SHADER_CACHE_CAP; ++i) {
+        if (s_demo_shaders[i].used && s_demo_shaders[i].is_vert == is_vert &&
+            s_demo_shaders[i].hash == hash) {
+            return s_demo_shaders[i].shader;
+        }
+    }
+    return NULL;
+}
+
+static void demo_shader_miss(bool is_vert, uint64_t hash, const char *cg_src,
+                             size_t cg_len, void *user) {
+    (void)user;
+    if (!cg_src || cg_len == 0u) return;
+    VgxmShaderStage stage = is_vert ? VGXM_STAGE_VERTEX : VGXM_STAGE_FRAGMENT;
+    VgxmShader *sh = vgxm_shader_from_cg_cached("ux0:data/vitarsx_cache", cg_src, cg_len, stage);
+    if (!sh) {
+        sh = vgxm_shader_from_cg(cg_src, cg_len, stage, NULL);
+    }
+    FILE *logf = fopen("ux0:data/vitarsx_ps3_demo.log", "a");
+    if (logf) {
+        fprintf(logf, "[shader] %s hash=0x%016llx compiled=%s runtime_cg=%d\n",
+                is_vert ? "VP" : "FP", (unsigned long long)hash,
+                sh ? "OK" : "FAIL", vgxm_runtime_cg_available() ? 1 : 0);
+        fclose(logf);
+    }
+    if (!sh) return;
+    for (uint32_t i = 0; i < DEMO_SHADER_CACHE_CAP; ++i) {
+        if (!s_demo_shaders[i].used) {
+            s_demo_shaders[i].used    = true;
+            s_demo_shaders[i].is_vert = is_vert;
+            s_demo_shaders[i].hash    = hash;
+            s_demo_shaders[i].shader  = sh;
+            return;
+        }
+    }
+    vgxm_shader_destroy(sh);
+}
+
+static void demo_shader_cache_shutdown(void) {
+    for (uint32_t i = 0; i < DEMO_SHADER_CACHE_CAP; ++i) {
+        if (s_demo_shaders[i].used && s_demo_shaders[i].shader) {
+            vgxm_shader_destroy(s_demo_shaders[i].shader);
+        }
+    }
+    memset(s_demo_shaders, 0, sizeof(s_demo_shaders));
+}
+
 int main(void) {
     vppc_power_boost_clocks();
     vppc_thread_pin_current(VPPC_CORE_RENDER);
 
-    /* 1. Initialize VitaGXM + VitaRSX */
+    /* 1. Initialize VitaGXM (with runtime Cg compiler) + VitaRSX */
     VgxmDesc gxm_desc;
     vgxm_desc_defaults(&gxm_desc);
+    gxm_desc.enable_runtime_cg = true;
     if (vgxm_init(&gxm_desc) != VGXM_OK) {
         sceKernelExitProcess(1);
         return 1;
@@ -223,6 +285,9 @@ int main(void) {
         sceKernelExitProcess(2);
         return 2;
     }
+
+    vrsx_shader_set_lookup_callback(demo_shader_lookup, NULL);
+    vrsx_shader_set_miss_callback(demo_shader_miss, NULL);
 
     memset(s_rsx_io_mem, 0, sizeof(s_rsx_io_mem));
     vrsx_map_io_memory(s_rsx_io_mem, 0x00000000u, sizeof(s_rsx_io_mem));
@@ -360,6 +425,8 @@ int main(void) {
         uint64_t t_cpu = vppc_time_us();
 
         /* Build per-frame big-endian RSX FIFO: clear + upload VP matrix + indexed draw */
+        if (vgxm_begin_frame() != VGXM_OK) continue;
+
         FifoBuf fb;
         fb.count = 0u;
         fifo_push_1(&fb, VRSX_NV4097_SET_COLOR_CLEAR_VALUE, 0xFF141828u);
@@ -381,6 +448,7 @@ int main(void) {
         vrsx_submit_fifo_words(fb.words, fb.count);
         uint64_t t_gpu = vppc_time_us();
         vrsx_flip();
+        vgxm_end_frame();
         uint64_t t_swap = vppc_time_us();
 
         vppc_prof_record(&prof, t_cpu - t0, t_gpu - t_cpu, t_swap - t_gpu);
@@ -407,6 +475,7 @@ int main(void) {
 
     if (spurs) vcell_spurs_destroy(spurs);
     vrsx_shutdown();
+    demo_shader_cache_shutdown();
     vgxm_shutdown();
     sceKernelExitProcess(0);
     return 0;

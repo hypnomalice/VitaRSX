@@ -63,9 +63,14 @@ static inline uint32_t morton_spread16(uint32_t v) {
     return v;
 }
 
+static inline bool is_pow2(uint32_t v) {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
 VrsxResult vrsx_tex_unswizzle_2d(const void *src, uint32_t width, uint32_t height,
                                  uint32_t bpp, void *dst) {
     if (!src || !dst || width == 0u || height == 0u ||
+        !is_pow2(width) || !is_pow2(height) ||
         (bpp != 1u && bpp != 2u && bpp != 4u && bpp != 8u)) {
         return VRSX_ERR_INVALID_ARG;
     }
@@ -95,16 +100,15 @@ static void convert_argb8_be_row_to_rgba8(const uint8_t *src, uint8_t *dst,
                                           uint32_t width, bool force_opaque) {
     uint32_t x = 0u;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    if (!force_opaque) {
-        for (; x + 8u <= width; x += 8u) {
-            uint8x8x4_t argb = vld4_u8(src + (size_t)x * 4u);
-            uint8x8x4_t rgba;
-            rgba.val[0] = argb.val[1]; /* R */
-            rgba.val[1] = argb.val[2]; /* G */
-            rgba.val[2] = argb.val[3]; /* B */
-            rgba.val[3] = argb.val[0]; /* A */
-            vst4_u8(dst + (size_t)x * 4u, rgba);
-        }
+    uint8x8_t v255 = vdup_n_u8(255u);
+    for (; x + 8u <= width; x += 8u) {
+        uint8x8x4_t argb = vld4_u8(src + (size_t)x * 4u);
+        uint8x8x4_t rgba;
+        rgba.val[0] = argb.val[1]; /* R */
+        rgba.val[1] = argb.val[2]; /* G */
+        rgba.val[2] = argb.val[3]; /* B */
+        rgba.val[3] = force_opaque ? v255 : argb.val[0]; /* A */
+        vst4_u8(dst + (size_t)x * 4u, rgba);
     }
 #endif
     for (; x < width; ++x) {
@@ -170,8 +174,8 @@ VrsxResult vrsx_tex_decode_rgba8(const void *src, uint8_t raw_format,
             for (uint32_t x = 0; x < width; ++x) {
                 uint8_t g = srow[x * 2u + 0u];
                 uint8_t b = srow[x * 2u + 1u];
-                drow[x * 4u + 0u] = g;
-                drow[x * 4u + 1u] = b;
+                drow[x * 4u + 0u] = 0u;
+                drow[x * 4u + 1u] = g;
                 drow[x * 4u + 2u] = b;
                 drow[x * 4u + 3u] = 255u;
             }
@@ -270,7 +274,29 @@ VrsxResult vrsx_tex_downsample_2x_rgba8(const uint8_t *src_rgba8, uint32_t width
         const uint8_t *r0 = src_rgba8 + (size_t)(y * 2u) * width * 4u;
         const uint8_t *r1 = src_rgba8 + (size_t)(y * 2u + 1u) * width * 4u;
         uint8_t *dst = out_rgba8 + (size_t)y * nw * 4u;
-        for (uint32_t x = 0; x < nw; ++x) {
+        uint32_t x = 0u;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        uint32_t vec_end = nw & ~3u;
+        for (; x < vec_end; x += 4u) {
+            uint32x4_t a03 = vreinterpretq_u32_u8(vld1q_u8(r0 + (size_t)x * 8u));
+            uint32x4_t a47 = vreinterpretq_u32_u8(vld1q_u8(r0 + (size_t)x * 8u + 16u));
+            uint32x4_t b03 = vreinterpretq_u32_u8(vld1q_u8(r1 + (size_t)x * 8u));
+            uint32x4_t b47 = vreinterpretq_u32_u8(vld1q_u8(r1 + (size_t)x * 8u + 16u));
+            uint32x4x2_t p0 = vuzpq_u32(a03, a47);
+            uint32x4x2_t p1 = vuzpq_u32(b03, b47);
+            uint8x16_t p00 = vreinterpretq_u8_u32(p0.val[0]);
+            uint8x16_t p10 = vreinterpretq_u8_u32(p0.val[1]);
+            uint8x16_t p01 = vreinterpretq_u8_u32(p1.val[0]);
+            uint8x16_t p11 = vreinterpretq_u8_u32(p1.val[1]);
+            uint16x8_t sum_lo = vaddq_u16(vaddl_u8(vget_low_u8(p00), vget_low_u8(p10)),
+                                          vaddl_u8(vget_low_u8(p01), vget_low_u8(p11)));
+            uint16x8_t sum_hi = vaddq_u16(vaddl_u8(vget_high_u8(p00), vget_high_u8(p10)),
+                                          vaddl_u8(vget_high_u8(p01), vget_high_u8(p11)));
+            vst1q_u8(dst + (size_t)x * 4u,
+                     vcombine_u8(vrshrn_n_u16(sum_lo, 2), vrshrn_n_u16(sum_hi, 2)));
+        }
+#endif
+        for (; x < nw; ++x) {
             const uint8_t *p00 = r0 + (size_t)(x * 2u) * 4u;
             const uint8_t *p10 = p00 + 4u;
             const uint8_t *p01 = r1 + (size_t)(x * 2u) * 4u;

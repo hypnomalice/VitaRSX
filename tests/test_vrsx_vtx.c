@@ -128,6 +128,19 @@ int main(void) {
     VRSX_CHECK(tri_u16[0] == 0u && tri_u16[1] == 1u && tri_u16[2] == 2u);
     VRSX_CHECK(tri_u16[3] == 3u && tri_u16[4] == 4u && tri_u16[5] == 5u);
 
+    /* 6. Span > 65535 without out_u32 must return error (not VRSX_OK) */
+    uint32_t u32_off = 700u;
+    uint32_t wide_idx[3] = { 0u, 1u, 70000u };
+    for (int i = 0; i < 3; ++i) put_be32(vram + u32_off + i * 4, wide_idx[i]);
+    st.index_offset = u32_off;
+    st.index_type   = VRSX_INDEX_U32;
+    VRSX_CHECK(vrsx_idx_expand_triangles(&st, VRSX_PRIM_TRIANGLES, true, 0u, 3u,
+                                         tri_u16, NULL, 16u, &einfo) == VRSX_ERR_INVALID_ARG);
+    uint32_t tri_u32[16];
+    VRSX_CHECK(vrsx_idx_expand_triangles(&st, VRSX_PRIM_TRIANGLES, true, 0u, 3u,
+                                         NULL, tri_u32, 16u, &einfo) == VRSX_OK);
+    VRSX_CHECK(einfo.use_u32 && tri_u32[2] == 70000u);
+
     vrsx_shutdown();
     printf("[PASS] test_vrsx_vtx (F32/F16/S1/U8N/CMP unpack, quad/strip+restart index rebase)\n");
     return 0;

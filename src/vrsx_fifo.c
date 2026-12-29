@@ -66,7 +66,8 @@ void *vrsx_addr_to_host(uint8_t location, uint32_t offset, size_t *out_avail_byt
     return g_vrsx.io_pages[page] + in_page;
 }
 
-static void exec_method(uint32_t method, uint32_t val, VrsxState *st, VrsxStats *stats,
+static void exec_method(uint32_t method, uint32_t val, bool non_inc,
+                        VrsxState *st, VrsxStats *stats,
                         const VrsxFifoCallbacks *cbs, void *user) {
     if (stats) stats->methods_executed++;
 
@@ -146,8 +147,15 @@ static void exec_method(uint32_t method, uint32_t val, VrsxState *st, VrsxStats 
     /* Vertex Program microcode upload: 0x0B88..0x0C04 (32 words = 8 instructions per packet) */
     if (method >= VRSX_NV4097_SET_TRANSFORM_PROGRAM &&
         method < VRSX_NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u) {
-        uint32_t word_idx = (method - VRSX_NV4097_SET_TRANSFORM_PROGRAM) >> 2;
-        uint32_t lane = word_idx & 3u;
+        uint32_t lane;
+        if (non_inc) {
+            lane = g_vrsx.vp_noninc_lane & 3u;
+            g_vrsx.vp_noninc_lane = (uint8_t)((lane + 1u) & 3u);
+        } else {
+            uint32_t word_idx = (method - VRSX_NV4097_SET_TRANSFORM_PROGRAM) >> 2;
+            lane = word_idx & 3u;
+            g_vrsx.vp_noninc_lane = 0u;
+        }
         uint32_t slot = st->vp_load_slot;
         if (slot < VRSX_MAX_VP_INSNS) {
             st->vp_ucode[slot][lane] = val;
@@ -157,6 +165,7 @@ static void exec_method(uint32_t method, uint32_t val, VrsxState *st, VrsxStats 
                     st->vp_insn_count = slot + 1u;
                 }
             }
+            g_vrsx.vp_dirty = true;
         }
         return;
     }
@@ -282,9 +291,12 @@ static void exec_method(uint32_t method, uint32_t val, VrsxState *st, VrsxStats 
         break;
     case VRSX_NV4097_SET_TRANSFORM_PROGRAM_LOAD:
         st->vp_load_slot = val % VRSX_MAX_VP_INSNS;
+        g_vrsx.vp_noninc_lane = 0u;
+        g_vrsx.vp_dirty = true;
         break;
     case VRSX_NV4097_SET_TRANSFORM_PROGRAM_START:
         st->vp_start_slot = val % VRSX_MAX_VP_INSNS;
+        g_vrsx.vp_dirty = true;
         break;
     case VRSX_NV4097_SET_TRANSFORM_CONSTANT_LOAD:
         st->vp_const_load_slot = val;
@@ -292,6 +304,7 @@ static void exec_method(uint32_t method, uint32_t val, VrsxState *st, VrsxStats 
     case VRSX_NV4097_SET_SHADER_PROGRAM:
         st->fp_location = (uint8_t)((val & 3u) == 2u ? VRSX_LOC_MAIN : VRSX_LOC_LOCAL);
         st->fp_offset   = val & 0xFFFFFFFCu;
+        g_vrsx.fp_dirty = true;
         break;
     case VRSX_NV4097_SET_SHADER_CONTROL:
         st->fp_control = val;
@@ -371,7 +384,7 @@ VrsxResult vrsx_fifo_exec_words(const uint32_t *be_words, size_t word_count,
 
         for (uint32_t k = 0; k < count; ++k) {
             uint32_t val = vrsx_bswap32(be_words[i++]);
-            exec_method(method, val, state, stats, cbs, user);
+            exec_method(method, val, non_inc, state, stats, cbs, user);
             if (!non_inc) method += 4u;
         }
     }
@@ -422,12 +435,13 @@ VrsxResult vrsx_fifo_exec_io(uint32_t io_get, uint32_t io_put,
         uint32_t count = (hdr >> 18) & 0x7FFu;
         uint32_t method = hdr & 0x1FFCu;
         for (uint32_t k = 0; k < count; ++k) {
+            if (call_sp == 0u && cur == io_put) return VRSX_ERR_BAD_FIFO;
             size_t davail = 0u;
             const uint32_t *dptr = (const uint32_t *)vrsx_addr_to_host(VRSX_LOC_MAIN, cur, &davail);
             if (!dptr || davail < 4u) return VRSX_ERR_BAD_FIFO;
             uint32_t val = vrsx_bswap32(*dptr);
             cur += 4u;
-            exec_method(method, val, state, stats, cbs, user);
+            exec_method(method, val, non_inc, state, stats, cbs, user);
             if (!non_inc) method += 4u;
         }
     }

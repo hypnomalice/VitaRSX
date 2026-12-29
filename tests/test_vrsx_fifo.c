@@ -95,6 +95,22 @@ int main(void) {
     VRSX_CHECK(st.clear_color == 0xAABBCCDDu);
     VRSX_CHECK(log.last_ref == 0x00000099u);
 
+    /* Guard io_put overshoot on misaligned packet count */
+    main_stream[0] = pkt_inc(VRSX_NV4097_SET_REFERENCE, 4u);
+    main_stream[1] = to_be32(0x11111111u);
+    VRSX_CHECK(vrsx_fifo_exec_io(0u, 8u, &st, &stats, &cbs, &log) == VRSX_ERR_BAD_FIFO);
+
+    /* Non-incrementing SET_TRANSFORM_PROGRAM advances vp_load_slot every 4 words */
+    uint32_t vp_noninc[11];
+    vp_noninc[0] = pkt_inc(VRSX_NV4097_SET_TRANSFORM_PROGRAM_LOAD, 1u);
+    vp_noninc[1] = to_be32(0u);
+    vp_noninc[2] = to_be32(0x40000000u | (8u << 18) | (VRSX_NV4097_SET_TRANSFORM_PROGRAM & 0x1FFCu));
+    for (uint32_t k = 0; k < 8u; ++k) vp_noninc[3u + k] = to_be32(0xA000u + k);
+    st.vp_insn_count = 0u;
+    VRSX_CHECK(vrsx_fifo_exec_words(vp_noninc, 11u, &st, &stats, &cbs, &log) == VRSX_OK);
+    VRSX_CHECK(st.vp_load_slot == 2u && st.vp_insn_count == 2u);
+    VRSX_CHECK(st.vp_ucode[0][3] == 0xA003u && st.vp_ucode[1][0] == 0xA004u && st.vp_ucode[1][3] == 0xA007u);
+
     VRSX_CHECK(vrsx_unmap_io_memory(0u, VRSX_IO_PAGE_SIZE) == VRSX_OK);
     free(io_buf);
     vrsx_shutdown();

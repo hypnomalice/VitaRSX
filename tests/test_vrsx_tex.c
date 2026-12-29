@@ -51,6 +51,18 @@ int main(void) {
     VRSX_CHECK(vrsx_tex_downsample_2x_rgba8(rgba, 4u, 4u, down) == VRSX_OK);
     VRSX_CHECK(down[1] == 0x55u && down[2] == 0xFFu && down[3] == 0xAAu);
 
-    printf("[PASS] test_vrsx_tex (A8R8G8B8 BE->RGBA8, Morton unswizzle, native DXT, 2x downsample)\n");
+    /* 5. Non-POT swizzled guard regression */
+    VRSX_CHECK(vrsx_tex_unswizzle_2d(swizzled, 3u, 4u, 4u, linear) == VRSX_ERR_INVALID_ARG);
+    VRSX_CHECK(vrsx_tex_unswizzle_2d(swizzled, 4u, 6u, 4u, linear) == VRSX_ERR_INVALID_ARG);
+
+    /* 6. G8B8 decode regression (R=0, G=byte0, B=byte1, A=255) */
+    uint8_t g8b8[4] = { 0x34u, 0x78u, 0xABu, 0xCDu };
+    uint8_t g8b8_out[8];
+    VRSX_CHECK(vrsx_tex_decode_rgba8(g8b8, (uint8_t)(VRSX_TEX_FMT_G8B8 | VRSX_TEX_FMT_LN_BIT),
+                                     2u, 1u, 4u, g8b8_out) == VRSX_OK);
+    VRSX_CHECK(g8b8_out[0] == 0u && g8b8_out[1] == 0x34u && g8b8_out[2] == 0x78u && g8b8_out[3] == 255u);
+    VRSX_CHECK(g8b8_out[4] == 0u && g8b8_out[5] == 0xABu && g8b8_out[6] == 0xCDu && g8b8_out[7] == 255u);
+
+    printf("[PASS] test_vrsx_tex (A8R8G8B8, G8B8, Morton POT guard, native DXT, 2x downsample)\n");
     return 0;
 }

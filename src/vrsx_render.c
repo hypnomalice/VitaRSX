@@ -143,6 +143,7 @@ typedef struct {
     uint8_t      location;
     uint8_t      format;
     uint16_t     width, height;
+    uint32_t     pitch;
     uint64_t     content_hash;
     uint64_t     last_frame;
     VgxmTexture *tex;
@@ -170,6 +171,19 @@ static struct {
     VrsxPipeSlot      pipe_cache[VRSX_PIPE_CACHE_CAP];
     uint64_t          frame_id;
     bool              pass_active;
+
+    /* Persistent scratch buffers (avoids Vita thread stack overflow & per-draw heap thrash) */
+    char              cg_scratch[8192];
+    uint32_t         *idx_scratch;
+    uint32_t          idx_scratch_cap;
+
+    /* Cached VP/FP analysis (recomputed only when microcode/program binding changes) */
+    bool              vp_info_valid;
+    VrsxShaderInfo    vp_info_cache;
+    bool              fp_info_valid;
+    uint8_t           fp_cached_loc;
+    uint32_t          fp_cached_off;
+    VrsxShaderInfo    fp_info_cache;
 } s_hw;
 
 static VgxmDepthFunc map_depth_func(uint16_t f) {
@@ -192,6 +206,33 @@ static VgxmCullMode map_cull_mode(const VrsxState *st) {
     bool cull_front = (st->cull_face == 0x0404u);
     if (cull_front) return front_ccw ? VGXM_CULL_CCW : VGXM_CULL_CW;
     return front_ccw ? VGXM_CULL_CW : VGXM_CULL_CCW;
+}
+
+static uint32_t encode_blend_op(uint16_t op) {
+    switch (op) {
+    case VRSX_BLEND_OP_MIN:              return 1u;
+    case VRSX_BLEND_OP_MAX:              return 2u;
+    case VRSX_BLEND_OP_SUBTRACT:         return 3u;
+    case VRSX_BLEND_OP_REVERSE_SUBTRACT: return 4u;
+    case VRSX_BLEND_OP_ADD:
+    default:                             return 0u;
+    }
+}
+
+static uint32_t encode_blend_factor(uint16_t f) {
+    switch (f) {
+    case VRSX_BLEND_ZERO:                return 0u;
+    case VRSX_BLEND_ONE:                 return 1u;
+    case VRSX_BLEND_SRC_COLOR:           return 2u;
+    case VRSX_BLEND_ONE_MINUS_SRC_COLOR: return 3u;
+    case VRSX_BLEND_SRC_ALPHA:           return 4u;
+    case VRSX_BLEND_ONE_MINUS_SRC_ALPHA: return 5u;
+    case VRSX_BLEND_DST_ALPHA:           return 6u;
+    case VRSX_BLEND_ONE_MINUS_DST_ALPHA: return 7u;
+    case VRSX_BLEND_DST_COLOR:           return 8u;
+    case VRSX_BLEND_ONE_MINUS_DST_COLOR: return 9u;
+    default:                             return 1u;
+    }
 }
 
 static SceGxmBlendFunc map_blend_op(uint16_t op) {
@@ -267,6 +308,7 @@ void vrsx_backend_shutdown(void) {
         }
         free(s_hw.tex_cache);
     }
+    free(s_hw.idx_scratch);
     memset(&s_hw, 0, sizeof(s_hw));
 }
 
@@ -278,11 +320,24 @@ static VgxmTexture *resolve_rsx_texture(const VrsxTextureState *ts) {
 
     uint32_t elem = vrsx_tex_element_bytes(ts->format);
     if (elem == 0u) return NULL;
-    size_t raw_bytes = vrsx_tex_is_dxt(ts->format)
-        ? ((size_t)((ts->width + 3u) / 4u) * ((ts->height + 3u) / 4u) * elem)
-        : ((size_t)ts->width * ts->height * elem);
-    if (raw_bytes > avail) raw_bytes = avail;
-    uint64_t chash = vrsx_tex_hash_bytes(src, raw_bytes);
+    size_t required_bytes;
+    if (vrsx_tex_is_dxt(ts->format)) {
+        size_t bw = ((size_t)ts->width + 3u) / 4u;
+        size_t bh = ((size_t)ts->height + 3u) / 4u;
+        size_t tight_row = bw * elem;
+        size_t src_row = (vrsx_tex_is_linear(ts->format) && ts->pitch >= tight_row) ? ts->pitch : tight_row;
+        required_bytes = (bh > 0u) ? ((bh - 1u) * src_row + tight_row) : 0u;
+    } else if (vrsx_tex_is_linear(ts->format)) {
+        size_t tight_row = (size_t)ts->width * elem;
+        size_t src_row = ts->pitch ? ts->pitch : tight_row;
+        if (src_row < tight_row) return NULL;
+        required_bytes = ((size_t)ts->height - 1u) * src_row + tight_row;
+    } else {
+        required_bytes = (size_t)ts->width * ts->height * elem;
+    }
+    if (required_bytes == 0u || required_bytes > avail) return NULL;
+
+    uint64_t chash = vrsx_tex_hash_bytes(src, required_bytes);
 
     uint32_t evict = 0u;
     uint64_t oldest = UINT64_MAX;
@@ -290,7 +345,7 @@ static VgxmTexture *resolve_rsx_texture(const VrsxTextureState *ts) {
         VrsxTexCacheSlot *e = &s_hw.tex_cache[i];
         if (e->in_use && e->offset == ts->offset && e->location == ts->location &&
             e->format == ts->format && e->width == ts->width && e->height == ts->height &&
-            e->content_hash == chash) {
+            e->pitch == ts->pitch && e->content_hash == chash) {
             e->last_frame = s_hw.frame_id;
             vgxm_texture_set_sampler(e->tex, map_filter(ts->min_filter), map_filter(ts->mag_filter),
                                      map_wrap(ts->wrap_s), map_wrap(ts->wrap_t));
@@ -381,6 +436,7 @@ static VgxmTexture *resolve_rsx_texture(const VrsxTextureState *ts) {
     slot->format       = ts->format;
     slot->width        = ts->width;
     slot->height       = ts->height;
+    slot->pitch        = ts->pitch;
     slot->content_hash = chash;
     slot->last_frame   = s_hw.frame_id;
     slot->tex          = gpu;
@@ -392,20 +448,32 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
     *out_max_const = 0u;
     if (st->vp_insn_count == 0u) return NULL;
 
-    VrsxShaderInfo vp_info;
-    if (vrsx_vp_analyze(st->vp_ucode, st->vp_insn_count, &vp_info) != VRSX_OK) return NULL;
-    *out_max_const = vp_info.max_const ? vp_info.max_const : 4u;
+    if (!s_hw.vp_info_valid || g_vrsx.vp_dirty) {
+        if (vrsx_vp_analyze(st->vp_ucode, st->vp_insn_count, &s_hw.vp_info_cache) != VRSX_OK) {
+            s_hw.vp_info_valid = false;
+            return NULL;
+        }
+        s_hw.vp_info_valid = true;
+        g_vrsx.vp_dirty = false;
+    }
+    const VrsxShaderInfo *vp_info = &s_hw.vp_info_cache;
+    *out_max_const = vp_info->max_const ? vp_info->max_const : 4u;
 
     VgxmShader *vs = g_vrsx.shader_lookup_cb
-        ? g_vrsx.shader_lookup_cb(true, vp_info.hash, g_vrsx.shader_lookup_user) : NULL;
+        ? g_vrsx.shader_lookup_cb(true, vp_info->hash, g_vrsx.shader_lookup_user) : NULL;
     if (vs) {
         g_vrsx.stats.shader_hits++;
     } else {
         g_vrsx.stats.shader_misses++;
         if (g_vrsx.shader_miss_cb) {
-            char cg[8192];
-            int len = vrsx_vp_decompile_cg(st->vp_ucode, st->vp_insn_count, cg, sizeof(cg), NULL);
-            if (len > 0) g_vrsx.shader_miss_cb(true, vp_info.hash, cg, (size_t)len, g_vrsx.shader_miss_user);
+            int len = vrsx_vp_decompile_cg(st->vp_ucode, st->vp_insn_count,
+                                           s_hw.cg_scratch, sizeof(s_hw.cg_scratch), NULL);
+            if (len > 0) {
+                g_vrsx.shader_miss_cb(true, vp_info->hash, s_hw.cg_scratch, (size_t)len, g_vrsx.shader_miss_user);
+                if (g_vrsx.shader_lookup_cb) {
+                    vs = g_vrsx.shader_lookup_cb(true, vp_info->hash, g_vrsx.shader_lookup_user);
+                }
+            }
         }
     }
 
@@ -414,20 +482,35 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
     size_t fp_avail = 0u;
     const uint32_t *fp_words = (const uint32_t *)vrsx_addr_to_host(st->fp_location, st->fp_offset, &fp_avail);
     if (fp_words && fp_avail >= 16u) {
-        VrsxShaderInfo fp_info;
         uint32_t max_fp_insns = (uint32_t)(fp_avail / 16u);
-        if (vrsx_fp_analyze(fp_words, max_fp_insns, &fp_info) == VRSX_OK) {
-            fp_hash = fp_info.hash;
+        if (!s_hw.fp_info_valid || g_vrsx.fp_dirty ||
+            s_hw.fp_cached_loc != st->fp_location || s_hw.fp_cached_off != st->fp_offset) {
+            if (vrsx_fp_analyze(fp_words, max_fp_insns, &s_hw.fp_info_cache) == VRSX_OK) {
+                s_hw.fp_info_valid = true;
+                s_hw.fp_cached_loc = st->fp_location;
+                s_hw.fp_cached_off = st->fp_offset;
+                g_vrsx.fp_dirty    = false;
+            } else {
+                s_hw.fp_info_valid = false;
+            }
+        }
+        if (s_hw.fp_info_valid) {
+            fp_hash = s_hw.fp_info_cache.hash;
             fs = g_vrsx.shader_lookup_cb
-                ? g_vrsx.shader_lookup_cb(false, fp_info.hash, g_vrsx.shader_lookup_user) : NULL;
+                ? g_vrsx.shader_lookup_cb(false, fp_hash, g_vrsx.shader_lookup_user) : NULL;
             if (fs) {
                 g_vrsx.stats.shader_hits++;
             } else {
                 g_vrsx.stats.shader_misses++;
                 if (g_vrsx.shader_miss_cb) {
-                    char cg[8192];
-                    int len = vrsx_fp_decompile_cg(fp_words, max_fp_insns, cg, sizeof(cg), NULL);
-                    if (len > 0) g_vrsx.shader_miss_cb(false, fp_info.hash, cg, (size_t)len, g_vrsx.shader_miss_user);
+                    int len = vrsx_fp_decompile_cg(fp_words, max_fp_insns,
+                                                   s_hw.cg_scratch, sizeof(s_hw.cg_scratch), NULL);
+                    if (len > 0) {
+                        g_vrsx.shader_miss_cb(false, fp_hash, s_hw.cg_scratch, (size_t)len, g_vrsx.shader_miss_user);
+                        if (g_vrsx.shader_lookup_cb) {
+                            fs = g_vrsx.shader_lookup_cb(false, fp_hash, g_vrsx.shader_lookup_user);
+                        }
+                    }
                 }
             }
         }
@@ -436,16 +519,17 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
     if (!vs || !fs) return NULL;
 
     uint32_t bkey = st->blend_enable
-        ? (1u | ((uint32_t)(st->blend_sfactor_rgb & 0xFu) << 1)
-              | ((uint32_t)(st->blend_dfactor_rgb & 0xFu) << 5)
-              | ((uint32_t)(st->blend_sfactor_a   & 0xFu) << 9)
-              | ((uint32_t)(st->blend_dfactor_a   & 0xFu) << 13)
-              | ((uint32_t)(st->blend_op_rgb      & 0xFu) << 17)
-              | ((uint32_t)(st->blend_op_a        & 0xFu) << 21))
+        ? (1u | (encode_blend_factor(st->blend_sfactor_rgb) << 1)
+              | (encode_blend_factor(st->blend_dfactor_rgb) << 5)
+              | (encode_blend_factor(st->blend_sfactor_a)   << 9)
+              | (encode_blend_factor(st->blend_dfactor_a)   << 13)
+              | (encode_blend_op(st->blend_op_rgb)          << 17)
+              | (encode_blend_op(st->blend_op_a)            << 20))
         : 0u;
 
     VrsxPipeKey key;
-    key.vp_hash     = vp_info.hash;
+    memset(&key, 0, sizeof(key));
+    key.vp_hash     = vp_info->hash;
     key.fp_hash     = fp_hash;
     key.blend_key   = bkey;
     key.color_mask  = map_color_mask(st->color_mask);
@@ -478,12 +562,15 @@ static VrsxPipeSlot *resolve_pipeline(const VrsxState *st, bool use_u32_idx,
         ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT
         : SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
 
-    static const char *const kSem[4] = { "v0", "v1", "v2", "v3" };
+    static const char *const kSemFlat[4]   = { "v0", "v1", "v2", "v3" };
+    static const char *const kSemStruct[4] = { "vin.v0", "vin.v1", "vin.v2", "vin.v3" };
     pd.attrib_count = 0u;
     for (uint32_t a = 0; a < 4u; ++a) {
-        if (vgxm_shader_param(vs, kSem[a]) != NULL) {
+        const char *sem = vgxm_shader_param(vs, kSemFlat[a])   ? kSemFlat[a]
+                        : (vgxm_shader_param(vs, kSemStruct[a]) ? kSemStruct[a] : NULL);
+        if (sem != NULL) {
             VgxmVertexAttrib *va = &pd.attribs[pd.attrib_count++];
-            va->semantic        = kSem[a];
+            va->semantic        = sem;
             va->stream_index    = 0u;
             va->offset          = (uint16_t)(a * 16u);
             va->format          = SCE_GXM_ATTRIBUTE_FORMAT_F32;
@@ -555,8 +642,39 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
     vgxm_set_cull(map_cull_mode(st));
     uint32_t rw = 960u, rh = 544u;
     vgxm_get_render_resolution(&rw, &rh);
-    vgxm_set_viewport(0.0f, 0.0f, (float)rw, (float)rh, st->clip_min, st->clip_max);
-    vgxm_set_scissor(0u, 0u, rw, rh);
+    uint32_t surf_w = st->surface.clip_w ? st->surface.clip_w : rw;
+    uint32_t surf_h = st->surface.clip_h ? st->surface.clip_h : rh;
+    float sx = (float)rw / (float)surf_w;
+    float sy = (float)rh / (float)surf_h;
+
+    float vx = st->vp_w ? ((float)st->vp_x * sx) : 0.0f;
+    float vy = st->vp_h ? ((float)st->vp_y * sy) : 0.0f;
+    float vw = st->vp_w ? ((float)st->vp_w * sx) : (float)rw;
+    float vh = st->vp_h ? ((float)st->vp_h * sy) : (float)rh;
+    if (g_vrsx.desc.flip_vertical) {
+        vgxm_set_viewport(vx, vy + vh, vw, -vh, st->clip_min, st->clip_max);
+    } else {
+        vgxm_set_viewport(vx, vy, vw, vh, st->clip_min, st->clip_max);
+    }
+
+    if (st->sc_w > 0u && st->sc_h > 0u) {
+        uint32_t scx = (uint32_t)((float)st->sc_x * sx);
+        uint32_t scy = (uint32_t)((float)st->sc_y * sy);
+        uint32_t scw = (uint32_t)((float)st->sc_w * sx + 0.5f);
+        uint32_t sch = (uint32_t)((float)st->sc_h * sy + 0.5f);
+        if (scx >= rw || scy >= rh || scw == 0u || sch == 0u) {
+            vgxm_set_scissor(0u, 0u, 0u, 0u);
+        } else {
+            if (scw > rw - scx) scw = rw - scx;
+            if (sch > rh - scy) sch = rh - scy;
+            if (g_vrsx.desc.flip_vertical) {
+                scy = (rh > scy + sch) ? (rh - scy - sch) : 0u;
+            }
+            vgxm_set_scissor(scx, scy, scw, sch);
+        }
+    } else {
+        vgxm_set_scissor(0u, 0u, rw, rh);
+    }
 
     for (uint32_t u = 0; u < VRSX_MAX_FRAG_TEXTURES; ++u) {
         if (st->textures[u].enabled) {
@@ -568,35 +686,41 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
     uint32_t max_idx = vrsx_idx_max_expanded(prim, count);
     if (max_idx == 0u) return;
 
-    /* Expand indices into temporary scratch first so we know exact u16 vs u32 and vertex range */
-    uint32_t *idx32 = (uint32_t *)malloc((size_t)max_idx * sizeof(uint32_t));
-    if (!idx32) return;
+    /* Reuse persistent index expansion scratch buffer instead of per-draw malloc/free */
+    if (max_idx > s_hw.idx_scratch_cap) {
+        uint32_t *nb = (uint32_t *)realloc(s_hw.idx_scratch, (size_t)max_idx * sizeof(uint32_t));
+        if (!nb) return;
+        s_hw.idx_scratch = nb;
+        s_hw.idx_scratch_cap = max_idx;
+    }
+    uint32_t *idx32 = s_hw.idx_scratch;
 
     VrsxIndexExpandInfo einfo;
     if (vrsx_idx_expand_triangles(st, prim, indexed, first, count,
                                   NULL, idx32, max_idx, &einfo) != VRSX_OK ||
         einfo.tri_index_count == 0u) {
-        free(idx32);
         return;
     }
+
+    /* Guard against wrap or huge sparse vertex index spans */
+    if (einfo.max_vertex < einfo.min_vertex) return;
+    uint32_t span = einfo.max_vertex - einfo.min_vertex;
+    if (span >= 262144u) return;
+    uint32_t vtx_count = span + 1u;
 
     uint32_t max_const = 0u;
     VrsxPipeSlot *pslot = resolve_pipeline(st, einfo.use_u32, &max_const);
     if (!pslot) {
-        free(idx32);
         return;
     }
 
-    uint32_t vtx_count = (einfo.max_vertex - einfo.min_vertex) + 1u;
     VrsxStdVertex *vbo = (VrsxStdVertex *)vgxm_alloc_transient((size_t)vtx_count * sizeof(VrsxStdVertex), 16u);
     void *ibo = vgxm_alloc_transient((size_t)einfo.tri_index_count * (einfo.use_u32 ? 4u : 2u), 4u);
     if (!vbo || !ibo) {
-        free(idx32);
         return;
     }
 
     if (vrsx_vtx_unpack_std(st, einfo.min_vertex, vtx_count, vbo) != VRSX_OK) {
-        free(idx32);
         return;
     }
 
@@ -608,7 +732,6 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
             ibo16[i] = (uint16_t)idx32[i];
         }
     }
-    free(idx32);
 
     vgxm_bind_pipeline(pslot->pipe);
     vgxm_bind_vertex_stream(0u, vbo);

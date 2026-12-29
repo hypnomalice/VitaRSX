@@ -14,6 +14,9 @@ typedef struct {
     VrsxState            state;
     VrsxStats            stats;
     uint8_t             *io_pages[VRSX_MAX_IO_MAPPINGS];
+    bool                 vp_dirty;
+    bool                 fp_dirty;
+    uint8_t              vp_noninc_lane;
 
     VrsxShaderMissFn     shader_miss_cb;
     void                *shader_miss_user;
