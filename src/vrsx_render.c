@@ -1087,6 +1087,64 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         if (!s_hw.pass_active) return;
     }
 
+    uint32_t max_idx = vrsx_idx_max_expanded(prim, count);
+    if (max_idx == 0u) return;
+
+    /* Reuse persistent index expansion scratch buffer instead of per-draw malloc/free */
+    if (max_idx > s_hw.idx_scratch_cap) {
+        uint32_t *nb = (uint32_t *)realloc(s_hw.idx_scratch, (size_t)max_idx * sizeof(uint32_t));
+        if (!nb) return;
+        s_hw.idx_scratch = nb;
+        s_hw.idx_scratch_cap = max_idx;
+    }
+    uint32_t *idx32 = s_hw.idx_scratch;
+
+    VrsxIndexExpandInfo einfo;
+    if (vrsx_idx_expand_triangles(st, prim, indexed, first, count,
+                                  NULL, idx32, max_idx, &einfo) != VRSX_OK ||
+        einfo.tri_index_count == 0u) {
+        return;
+    }
+
+    /* Guard against wrap or huge sparse vertex index spans */
+    if (einfo.max_vertex < einfo.min_vertex) return;
+    uint32_t span = einfo.max_vertex - einfo.min_vertex;
+    if (span >= 262144u) return;
+    uint32_t vtx_count = span + 1u;
+
+    uint32_t max_const = 0u;
+    VrsxPipeSlot *pslot = resolve_pipeline(st, einfo.use_u32, &max_const);
+    if (!pslot) {
+        return;
+    }
+
+    const void *vbo = resolve_or_unpack_vbo(st, einfo.min_vertex, vtx_count, dctx);
+    size_t ibo_bytes = (size_t)einfo.tri_index_count * (einfo.use_u32 ? 4u : 2u);
+    void *ibo = dctx ? vgxm_dctx_alloc_transient(dctx, ibo_bytes, 4u)
+                     : vgxm_alloc_transient(ibo_bytes, 4u);
+    if (!vbo || !ibo) {
+        return;
+    }
+
+    if (einfo.use_u32) {
+        memcpy(ibo, idx32, (size_t)einfo.tri_index_count * 4u);
+    } else {
+        uint16_t *ibo16 = (uint16_t *)ibo;
+        for (uint32_t i = 0; i < einfo.tri_index_count; ++i) {
+            ibo16[i] = (uint16_t)idx32[i];
+        }
+    }
+
+    /* Bind pipeline FIRST so SceGxm vertex/fragment programs are active before
+     * setting dynamic raster overrides, textures, streams, and uniforms. */
+    VgxmPipeline **last_pipe_slot = rec ? &rec->rec_last_pipe : &s_hw.last_bound_pipe;
+    bool pipe_changed = (pslot->pipe != *last_pipe_slot);
+    if (pipe_changed) {
+        if (dctx) vgxm_dctx_bind_pipeline(dctx, pslot->pipe);
+        else      vgxm_bind_pipeline(pslot->pipe);
+        *last_pipe_slot = pslot->pipe;
+    }
+
     VgxmDepthFunc dfunc = map_depth_func(st->depth_func);
     VgxmCullMode  cmode = map_cull_mode(st);
     if (dctx) {
@@ -1148,61 +1206,6 @@ static void submit_draw_common(VrsxPrimitive prim, uint32_t first, uint32_t coun
         }
     }
 
-    uint32_t max_idx = vrsx_idx_max_expanded(prim, count);
-    if (max_idx == 0u) return;
-
-    /* Reuse persistent index expansion scratch buffer instead of per-draw malloc/free */
-    if (max_idx > s_hw.idx_scratch_cap) {
-        uint32_t *nb = (uint32_t *)realloc(s_hw.idx_scratch, (size_t)max_idx * sizeof(uint32_t));
-        if (!nb) return;
-        s_hw.idx_scratch = nb;
-        s_hw.idx_scratch_cap = max_idx;
-    }
-    uint32_t *idx32 = s_hw.idx_scratch;
-
-    VrsxIndexExpandInfo einfo;
-    if (vrsx_idx_expand_triangles(st, prim, indexed, first, count,
-                                  NULL, idx32, max_idx, &einfo) != VRSX_OK ||
-        einfo.tri_index_count == 0u) {
-        return;
-    }
-
-    /* Guard against wrap or huge sparse vertex index spans */
-    if (einfo.max_vertex < einfo.min_vertex) return;
-    uint32_t span = einfo.max_vertex - einfo.min_vertex;
-    if (span >= 262144u) return;
-    uint32_t vtx_count = span + 1u;
-
-    uint32_t max_const = 0u;
-    VrsxPipeSlot *pslot = resolve_pipeline(st, einfo.use_u32, &max_const);
-    if (!pslot) {
-        return;
-    }
-
-    const void *vbo = resolve_or_unpack_vbo(st, einfo.min_vertex, vtx_count, dctx);
-    size_t ibo_bytes = (size_t)einfo.tri_index_count * (einfo.use_u32 ? 4u : 2u);
-    void *ibo = dctx ? vgxm_dctx_alloc_transient(dctx, ibo_bytes, 4u)
-                     : vgxm_alloc_transient(ibo_bytes, 4u);
-    if (!vbo || !ibo) {
-        return;
-    }
-
-    if (einfo.use_u32) {
-        memcpy(ibo, idx32, (size_t)einfo.tri_index_count * 4u);
-    } else {
-        uint16_t *ibo16 = (uint16_t *)ibo;
-        for (uint32_t i = 0; i < einfo.tri_index_count; ++i) {
-            ibo16[i] = (uint16_t)idx32[i];
-        }
-    }
-
-    VgxmPipeline **last_pipe_slot = rec ? &rec->rec_last_pipe : &s_hw.last_bound_pipe;
-    bool pipe_changed = (pslot->pipe != *last_pipe_slot);
-    if (pipe_changed) {
-        if (dctx) vgxm_dctx_bind_pipeline(dctx, pslot->pipe);
-        else      vgxm_bind_pipeline(pslot->pipe);
-        *last_pipe_slot = pslot->pipe;
-    }
     if (dctx) vgxm_dctx_bind_vertex_stream(dctx, 0u, vbo);
     else      vgxm_bind_vertex_stream(0u, vbo);
 

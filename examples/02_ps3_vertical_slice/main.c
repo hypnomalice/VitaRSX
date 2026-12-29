@@ -517,6 +517,12 @@ int main(void) {
     vrsx_ps3_fifo_push_1(&bridge, t0 + 0x18u, (32u << 16) | 32u);
     vrsx_ps3_rsx_flush_and_reset(&bridge);
 
+    FILE *init_log = fopen("ux0:data/vitaps3_vertical_slice.log", "w");
+    if (init_log) {
+        fprintf(init_log, "=== VitaPS3 Vertical Slice (VPS300001) ===\n");
+        fclose(init_log);
+    }
+
     /* 7. Record static orbital backdrop ring ONCE into a hardware VrsxCmdList */
     VrsxCmdList *static_ring_cl = vrsx_cmdlist_create(NULL);
     if (static_ring_cl && vrsx_cmdlist_begin_record(static_ring_cl) == VRSX_OK) {
@@ -547,10 +553,9 @@ int main(void) {
         vrsx_cmdlist_end_record(static_ring_cl);
     }
 
-    FILE *init_log = fopen("ux0:data/vitaps3_vertical_slice.log", "w");
+    init_log = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
     if (init_log) {
-        fprintf(init_log, "=== VitaPS3 Vertical Slice (VPS300001) ===\n"
-                          "runtime_cg=%d static_cmdlist_valid=%d static_cmdlist_draws=%u\n",
+        fprintf(init_log, "runtime_cg=%d static_cmdlist_valid=%d static_cmdlist_draws=%u\n",
                 vgxm_runtime_cg_available() ? 1 : 0,
                 vrsx_cmdlist_is_valid(static_ring_cl) ? 1 : 0,
                 vrsx_cmdlist_draw_count(static_ring_cl));
@@ -626,16 +631,32 @@ int main(void) {
         vrsx_submit_fifo_words(clear_words, 6u);
 
         /* Replay static backdrop ring in 1 hardware sceGxmExecuteCommandList call */
+        if (frame == 0u) {
+            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
+            if (lf) { fprintf(lf, "[f0] before_cmdlist_execute\n"); fclose(lf); }
+        }
         if (vrsx_cmdlist_is_valid(static_ring_cl)) {
             vrsx_cmdlist_execute(static_ring_cl);
+        }
+        if (frame == 0u) {
+            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
+            if (lf) { fprintf(lf, "[f0] after_cmdlist_execute before_rsx_flush\n"); fclose(lf); }
         }
 
         /* Execute PPU's big-endian NV4097 pushbuffer directly from XDR */
         vrsx_ps3_rsx_flush_and_reset(&bridge);
         uint64_t t_rsx1 = vppc_time_us();
 
+        if (frame == 0u) {
+            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
+            if (lf) { fprintf(lf, "[f0] after_rsx_flush before_flip\n"); fclose(lf); }
+        }
         vrsx_flip();
         vgxm_end_frame();
+        if (frame == 0u) {
+            FILE *lf = fopen("ux0:data/vitaps3_vertical_slice.log", "a");
+            if (lf) { fprintf(lf, "[f0] after_end_frame OK\n"); fclose(lf); }
+        }
         uint64_t t_swap1 = vppc_time_us();
 
         acc_ppu_us += (t_ppu1 - t_ppu0);
