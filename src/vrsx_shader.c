@@ -338,12 +338,12 @@ static void format_vp_src(const VrsxVpInsnInfo *inf, uint32_t op_idx, uint32_t c
 }
 
 static void format_fp_src(const VrsxFpInsnInfo *inf, uint32_t op_idx, const float cval[4],
-                          char out[128]) {
+                          char out[160]) {
     const VrsxShaderSrc *s = &inf->src[op_idx];
-    char base[72];
+    char base[96];
 
     if (s->reg_type == FP_REG_CONST) {
-        snprintf(base, sizeof(base), "float4(%.6gf, %.6gf, %.6gf, %.6gf)",
+        snprintf(base, sizeof(base), "float4(%.6ff, %.6ff, %.6ff, %.6ff)",
                  cval[0], cval[1], cval[2], cval[3]);
     } else if (s->reg_type == FP_REG_INPUT) {
         if (inf->src_attr == 1u) {
@@ -358,10 +358,10 @@ static void format_fp_src(const VrsxFpInsnInfo *inf, uint32_t op_idx, const floa
     char swz[6];
     format_swizzle(s->swizzle, swz);
 
-    char inner[96];
+    char inner[112];
     snprintf(inner, sizeof(inner), "%s%s", base, swz);
 
-    char scaled[112];
+    char scaled[136];
     switch (s->scale) {
     case 1u: snprintf(scaled, sizeof(scaled), "(2.0f * %s)", inner); break;
     case 2u: snprintf(scaled, sizeof(scaled), "(%s - 0.5f)", inner); break;
@@ -370,13 +370,13 @@ static void format_fp_src(const VrsxFpInsnInfo *inf, uint32_t op_idx, const floa
     }
 
     if (s->negate && s->abs_val) {
-        snprintf(out, 128u, "(-abs(%s))", scaled);
+        snprintf(out, 160u, "(-abs(%s))", scaled);
     } else if (s->abs_val) {
-        snprintf(out, 128u, "abs(%s)", scaled);
+        snprintf(out, 160u, "abs(%s)", scaled);
     } else if (s->negate) {
-        snprintf(out, 128u, "(-%s)", scaled);
+        snprintf(out, 160u, "(-%s)", scaled);
     } else {
-        snprintf(out, 128u, "%s", scaled);
+        snprintf(out, 160u, "%s", scaled);
     }
 }
 
@@ -483,6 +483,7 @@ int vrsx_vp_decompile_cg(const uint32_t (*insns)[4], uint32_t max_insns,
             case VP_SCA_SIN: snprintf(sexpr, sizeof(sexpr), "float4(sin((%s).x))", s2); break;
             case VP_SCA_COS: snprintf(sexpr, sizeof(sexpr), "float4(cos((%s).x))", s2); break;
             case VP_SCA_LIT: snprintf(sexpr, sizeof(sexpr), "lit((%s).x, (%s).y, (%s).w)", s2, s2, s2); break;
+            case VP_SCA_RET: sb_appendf(&sb, "    /* vp ret */\n"); break;
             default: break;
             }
             if (sexpr[0] != '\0') {
@@ -534,7 +535,7 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
             slot++;
         }
 
-        char wm[6], s0[128], s1[128], s2[128];
+        char wm[6], s0[160], s1[160], s2[160];
         format_wmask(inf.wmask, wm);
         format_fp_src(&inf, 0u, cval, s0);
         format_fp_src(&inf, 1u, cval, s1);
@@ -567,6 +568,32 @@ int vrsx_fp_decompile_cg(const uint32_t *raw_be_words, uint32_t max_insns,
             break;
         case FP_OP_MAX:
             sb_appendf(&sb, "    r[%u].%s = %smax(%s, %s).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            break;
+        case FP_OP_DST:
+            sb_appendf(&sb, "    r[%u].%s = %sfloat4(1.0f, (%s).y * (%s).y, (%s).z, (%s).w).%s%s;\n",
+                       dst, wm, sat_l, s0, s1, s0, s1, wm, sat_r);
+            break;
+        case FP_OP_SLT:
+            sb_appendf(&sb, "    r[%u].%s = %sstep(%s, (%s) - 1e-6f).%s%s;\n", dst, wm, sat_l, s1, s0, wm, sat_r);
+            break;
+        case FP_OP_SGE:
+            sb_appendf(&sb, "    r[%u].%s = %sstep(%s, %s).%s%s;\n", dst, wm, sat_l, s1, s0, wm, sat_r);
+            break;
+        case FP_OP_SLE:
+            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) <= (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            break;
+        case FP_OP_SGT:
+            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) > (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            break;
+        case FP_OP_SNE:
+            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) != (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            break;
+        case FP_OP_SEQ:
+            sb_appendf(&sb, "    r[%u].%s = %sfloat4((%s) == (%s)).%s%s;\n", dst, wm, sat_l, s0, s1, wm, sat_r);
+            break;
+        case FP_OP_TXD:
+            sb_appendf(&sb, "    r[%u].%s = %stex2D(u_tex%u, (%s).xy, (%s).xy, (%s).xy).%s%s;\n",
+                       dst, wm, sat_l, inf.tex_unit & 15u, s0, s1, s2, wm, sat_r);
             break;
         case FP_OP_FRC:
             sb_appendf(&sb, "    r[%u].%s = %sfrac(%s).%s%s;\n", dst, wm, sat_l, s0, wm, sat_r);

@@ -101,7 +101,7 @@ int main(void) {
     VRSX_CHECK(!fp_info.uses_kil);
     VRSX_CHECK(strstr(cg, "tex2D(u_tex0, (v_tex0).xy)") != NULL);
     VRSX_CHECK(strstr(cg, "saturate(") != NULL);
-    VRSX_CHECK(strstr(cg, "float4(0.5f, 0.25f, 1f, 1f)") != NULL);
+    VRSX_CHECK(strstr(cg, "float4(0.500000f, 0.250000f, 1.000000f, 1.000000f)") != NULL);
 
     printf("[PASS] test_vrsx_shader (NV47 VP/FP operands, swizzle/neg/scalar, inline consts, Vita Cg)\n");
     return 0;

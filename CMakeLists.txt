@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 
 option(VITARSX_HOST_ONLY "Build host-only VitaRSX library and tests without VitaSDK" OFF)
 option(VITARSX_BUILD_TESTS "Build VitaRSX host unit tests" ON)
+option(VITARSX_BUILD_EXAMPLES "Build VitaRSX PS Vita end-to-end demo VPK" OFF)
 
 if(NOT VITARSX_HOST_ONLY AND DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain file")
@@ -108,4 +109,26 @@ if(VITARSX_HOST_ONLY AND VITARSX_BUILD_TESTS)
         target_compile_options(${t} PRIVATE -Wall -Wextra -Wno-unused-parameter)
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
+endif()
+
+if(NOT VITARSX_HOST_ONLY AND VITARSX_BUILD_EXAMPLES AND VITA)
+    include("${VITASDK}/share/vita.cmake" REQUIRED)
+    find_package(VitaCell REQUIRED)
+    find_package(VitaPPC REQUIRED)
+
+    add_executable(vitarsx_ps3_demo examples/01_ps3_stack_demo/main.c)
+    target_link_libraries(vitarsx_ps3_demo PRIVATE
+        VitaRSX::VitaRSX
+        VitaCell::VitaCell
+        VitaPPC::VitaPPC
+        SceCtrl_stub
+    )
+    set_target_properties(vitarsx_ps3_demo PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_options(vitarsx_ps3_demo PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+    vita_create_self(vitarsx_ps3_demo.self vitarsx_ps3_demo)
+    vita_create_vpk(vitarsx_ps3_demo.vpk "VRSX00001" vitarsx_ps3_demo.self
+        VERSION "01.00"
+        NAME "VitaRSX PS3 Demo"
+    )
 endif()
